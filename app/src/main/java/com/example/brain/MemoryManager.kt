@@ -292,9 +292,9 @@ class MemoryManager(
         onCleanupAction?.invoke()
 
         val noticeText = if (downscaleTier != null) {
-            "RAM critically low (${snapshot.availableRamMb} MB free). Local AI model unloaded to prevent OOM — switch to ${downscaleTier.displayName} (${downscaleTier.sizeLabel})."
+            "RAM critically low (${snapshot.availableRamMb} MB free). Local AI model unloaded (Vosk <45 MB & Fast-Path stay active) — switch to ${downscaleTier.displayName} (${downscaleTier.sizeLabel})."
         } else {
-            "RAM critically low (${snapshot.availableRamMb} MB free). Unloaded Local AI model to prevent OOM; lightweight offline planner remains active."
+            "RAM critically low (${snapshot.availableRamMb} MB free). Local AI model unloaded to prevent OOM; Vosk wake-word (<45 MB) & Local Fast-Path remain active."
         }
 
         _state.update { current ->

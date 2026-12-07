@@ -83,6 +83,17 @@ class StepExecutor(context: Context) {
                 )
             }
 
+            "CLICK_NTH_ITEM" -> {
+                if (acc == null) return missingAccessibilityOutcome(action.action)
+                val idx = (if (action.id > 0) action.id else action.value.toIntOrNull() ?: 1).coerceAtLeast(1)
+                val ok = withContext(Dispatchers.Main) { acc.clickNthItem(idx) }
+                delay(UI_SETTLE_DELAY_MS)
+                SingleActionOutcome(
+                    success = ok,
+                    historyEntry = "CLICK_NTH_ITEM($idx) [${action.reason}] -> ${if (ok) "clicked" else "failed"}"
+                )
+            }
+
             "LONG_CLICK_ID" -> {
                 if (acc == null) return missingAccessibilityOutcome(action.action)
                 val ok = withContext(Dispatchers.Main) { acc.longClickById(action.id) }
@@ -146,6 +157,26 @@ class StepExecutor(context: Context) {
                 )
             }
 
+            "SWIPE_LEFT" -> {
+                if (acc == null) return missingAccessibilityOutcome(action.action)
+                val ok = withContext(Dispatchers.Main) { acc.swipeLeft() }
+                delay(UI_SETTLE_DELAY_MS)
+                SingleActionOutcome(
+                    success = ok,
+                    historyEntry = "SWIPE_LEFT -> ${if (ok) "swiped left" else "failed"}"
+                )
+            }
+
+            "SWIPE_RIGHT" -> {
+                if (acc == null) return missingAccessibilityOutcome(action.action)
+                val ok = withContext(Dispatchers.Main) { acc.swipeRight() }
+                delay(UI_SETTLE_DELAY_MS)
+                SingleActionOutcome(
+                    success = ok,
+                    historyEntry = "SWIPE_RIGHT -> ${if (ok) "swiped right" else "failed"}"
+                )
+            }
+
             "BACK" -> {
                 if (acc == null) return missingAccessibilityOutcome(action.action)
                 val ok = withContext(Dispatchers.Main) { acc.goBack() }
@@ -153,6 +184,56 @@ class StepExecutor(context: Context) {
                 SingleActionOutcome(
                     success = ok,
                     historyEntry = "BACK -> ${if (ok) "navigated back" else "failed"}"
+                )
+            }
+
+            "HOME" -> {
+                if (acc == null) return missingAccessibilityOutcome(action.action)
+                val ok = withContext(Dispatchers.Main) { acc.goHome() }
+                delay(900L)
+                SingleActionOutcome(
+                    success = ok,
+                    historyEntry = "HOME -> ${if (ok) "went home" else "failed"}"
+                )
+            }
+
+            "RECENTS" -> {
+                if (acc == null) return missingAccessibilityOutcome(action.action)
+                val ok = withContext(Dispatchers.Main) { acc.openRecents() }
+                delay(900L)
+                SingleActionOutcome(
+                    success = ok,
+                    historyEntry = "RECENTS -> ${if (ok) "opened recents" else "failed"}"
+                )
+            }
+
+            "NOTIFICATIONS" -> {
+                if (acc == null) return missingAccessibilityOutcome(action.action)
+                val ok = withContext(Dispatchers.Main) { acc.openNotifications() }
+                delay(900L)
+                SingleActionOutcome(
+                    success = ok,
+                    historyEntry = "NOTIFICATIONS -> ${if (ok) "opened notifications" else "failed"}"
+                )
+            }
+
+            "LOCK_SCREEN" -> {
+                if (acc == null) return missingAccessibilityOutcome(action.action)
+                val ok = withContext(Dispatchers.Main) { acc.lockScreen() }
+                SingleActionOutcome(
+                    success = ok,
+                    historyEntry = "LOCK_SCREEN -> ${if (ok) "screen locked" else "failed"}",
+                    checkScreenChange = false
+                )
+            }
+
+            "POWER_MENU" -> {
+                if (acc == null) return missingAccessibilityOutcome(action.action)
+                val ok = withContext(Dispatchers.Main) { acc.openPowerMenu() }
+                SingleActionOutcome(
+                    success = ok,
+                    historyEntry = "POWER_MENU -> ${if (ok) "opened power menu" else "failed"}",
+                    checkScreenChange = false
                 )
             }
 

@@ -17,6 +17,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <!-- Android 13+ (API 33+) -->
     <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
@@ -73,6 +74,7 @@
         <package android:name="com.android.chrome" />
         <package android:name="com.google.android.tts" />
         <package android:name="com.google.android.googlequicksearchbox" />
+        <package android:name="moe.shizuku.privileged.api" />
     </queries>
 
     <application
@@ -103,6 +105,12 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- Optional Default Launcher (Home) role so OmniVoice can persist as the primary home shell if chosen -->
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.HOME" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.ASSIST" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -113,17 +121,20 @@
             </intent-filter>
         </activity>
 
-        <!-- 2. Translucent Glassmorphic On-Demand Voice Overlay -->
+        <!-- 2. Translucent Glassmorphic On-Demand Voice Overlay (Lock-Screen Wake Ready) -->
         <activity
             android:name=".ui.VoiceOverlayActivity"
             android:excludeFromRecents="true"
             android:exported="false"
             android:launchMode="singleTask"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true"
             android:theme="@style/Theme.OmniVoice.TranslucentOverlay" />
 
-        <!-- 3. Default Digital Assistant Voice Interaction & Recognition Services -->
+        <!-- 3. Default Digital Assistant Voice Interaction & Recognition Services (Direct-Boot Persistent) -->
         <service
             android:name="com.omnivoice.agent.service.OmniVoiceInteractionService"
+            android:directBootAware="true"
             android:exported="true"
             android:label="@string/app_name"
             android:permission="android.permission.BIND_VOICE_INTERACTION">
@@ -137,11 +148,13 @@
 
         <service
             android:name="com.omnivoice.agent.service.OmniVoiceSessionService"
+            android:directBootAware="true"
             android:exported="true"
             android:permission="android.permission.BIND_VOICE_INTERACTION" />
 
         <service
             android:name="com.omnivoice.agent.service.OmniRecognitionService"
+            android:directBootAware="true"
             android:exported="true"
             android:label="@string/recognition_service_label">
             <intent-filter>
@@ -207,6 +220,22 @@
             android:exported="false">
             <intent-filter>
                 <action android:name="com.example.action.STOP_AUTONOMOUS_TASK" />
+            </intent-filter>
+        </receiver>
+
+        <!-- 9. Boot & App-Update Persistence Receiver (Keeps Default Assistant & Hands-Free Services Alive After Restart) -->
+        <receiver
+            android:name="com.omnivoice.agent.service.OmniBootPersistenceReceiver"
+            android:directBootAware="true"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                <action android:name="android.intent.action.USER_UNLOCKED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
             </intent-filter>
         </receiver>
     </application>

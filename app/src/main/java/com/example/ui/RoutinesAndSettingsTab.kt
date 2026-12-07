@@ -228,8 +228,8 @@ fun RoutinesAndSettingsTab(
 
                     PreferenceToggleRow(
                         icon = Icons.Filled.Memory,
-                        title = "Auto-Unload Local AI After 90s Idle",
-                        subtitle = "Protects 2–3 GB RAM phones (<60 MB idle background RAM)",
+                        title = "Auto-Unload Local AI After 60s Idle",
+                        subtitle = "Unloads LLM after 60s idle; Vosk wake-word (<45 MB) & Local Fast-Path stay active",
                         checked = prefs.autoUnloadIdleModel,
                         testTag = "toggle_auto_unload_model",
                         onCheckedChange = onToggleAutoUnloadModel
@@ -239,8 +239,8 @@ fun RoutinesAndSettingsTab(
 
                     PreferenceToggleRow(
                         icon = Icons.Filled.Psychology,
-                        title = "Local Deep Thinking (Larger Context)",
-                        subtitle = "Higher token depth for complex multi-app plans (best on 4+ GB RAM)",
+                        title = "Local Deep Thinking (Up to 384 Tokens)",
+                        subtitle = "Uses full 384-token budget & 30-node UI map for complex multi-app plans",
                         checked = prefs.enableDeepThinking,
                         testTag = "toggle_deep_thinking",
                         onCheckedChange = onToggleDeepThinking

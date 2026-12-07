@@ -129,15 +129,22 @@ data class LocalModelState(
 
 /**
  * 100% Offline Local AI Brain powered by MediaPipe LlmInference (ZERO Cloud API keys):
- * - Lazily loads the quantized Gemma/Qwen `.task` model on a dedicated single-thread dispatcher.
- * - Auto-unloads after 90s idle timeout or onTrimMemory() to keep idle RAM <60 MB on 2-3 GB RAM phones.
+ * - Enforces 4 GB RAM Optimization Rule: locked to Gemma-3-1B-INT4 (~550 MB) or Qwen2.5-1.5B-Q4 (~950 MB),
+ *   strict maxTokens cap of 384, and 30-node Accessibility UI maps.
+ * - Lazily loads the quantized `.task` model on a dedicated single-thread dispatcher.
+ * - Auto-unloads after 60s of inactivity or onTrimMemory() while keeping Vosk wake-word (<45 MB)
+ *   and Local Fast-Path completely active.
  * - Multi-Task Decomposition: splits compound Hinglish/Hindi/English commands into an ordered JSON TaskQueue.
  * - Auto-Reorder Rule: always moves PLAY_SONG to the LAST slot so music playback is never interrupted.
- * - Seamless Offline Heuristic Fallback: works immediately on Day 1 even before the 550 MB model finishes downloading.
  */
 object LocalBrainEngine {
     private const val TAG = "OmniLocalBrain"
-    private const val IDLE_UNLOAD_DELAY_MS = 90_000L
+    const val IDLE_UNLOAD_DELAY_MS = HardwareProfiler.IDLE_UNLOAD_TIMEOUT_MS // 60,000 ms (60s)
+    const val MAX_TOKENS_CAP = HardwareProfiler.MAX_TOKENS_CAP // 384 tokens
+
+    fun clampMaxTokens(requested: Int): Int = requested.coerceIn(128, MAX_TOKENS_CAP)
+
+    fun clampIdleUnloadMs(requestedMs: Long): Long = requestedMs.coerceIn(15_000L, IDLE_UNLOAD_DELAY_MS)
 
     private val inferenceDispatcher = Executors.newSingleThreadExecutor { r ->
         Thread(r, "omni-local-llm").apply { priority = Thread.NORM_PRIORITY - 1 }
@@ -155,12 +162,20 @@ object LocalBrainEngine {
         "OPEN_APP",
         "OPEN_URL",
         "CLICK_ID",
+        "CLICK_NTH_ITEM",
         "LONG_CLICK_ID",
         "TYPE_ID",
         "CLEAR_AND_TYPE_ID",
         "SCROLL_DOWN",
         "SCROLL_UP",
+        "SWIPE_LEFT",
+        "SWIPE_RIGHT",
         "BACK",
+        "HOME",
+        "RECENTS",
+        "NOTIFICATIONS",
+        "LOCK_SCREEN",
+        "POWER_MENU",
         "WAIT",
         "ASK_OK",
         "DONE",
@@ -171,6 +186,7 @@ object LocalBrainEngine {
         "CALL",
         "SEND_MESSAGE",
         "DELETE",
+        "LOCK_SCREEN",
         "PAYMENT"
     )
 
@@ -194,20 +210,21 @@ object LocalBrainEngine {
             _modelState.value = LocalModelState(
                 status = LocalModelStatus.LOADED_READY,
                 modelFileName = file.name,
-                detail = "Loaded in RAM: ${file.name} (auto-unloads after 90s idle)"
+                detail = "Loaded in RAM: ${file.name} (max $MAX_TOKENS_CAP tok · auto-unloads after 60s idle)"
             )
         } else {
             val mb = (file.length() / (1024L * 1024L)).coerceAtLeast(1L)
             _modelState.value = LocalModelState(
                 status = LocalModelStatus.UNLOADED_IDLE,
                 modelFileName = file.name,
-                detail = "Installed ($mb MB) · Idle unloaded to save RAM"
+                detail = "Installed ($mb MB) · LLM unloaded; Vosk wake-word (<45 MB) & Fast-Path active"
             )
         }
     }
 
     /**
-     * Immediately unloads MediaPipe LlmInference to reclaim RAM (called on idle timeout or Android onTrimMemory).
+     * Immediately unloads MediaPipe LlmInference to reclaim RAM (called after 60s inactivity or
+     * Android onTrimMemory). Never stops Vosk wake-word (<45 MB) or Local Fast-Path.
      */
     fun trimMemory() {
         idleUnloadJob?.cancel()
@@ -226,7 +243,7 @@ object LocalBrainEngine {
             _modelState.value = LocalModelState(
                 status = LocalModelStatus.UNLOADED_IDLE,
                 modelFileName = prevFile,
-                detail = "Unloaded to save RAM (<60 MB idle). Auto-loads on next AI task."
+                detail = "LLM unloaded after 60s idle · Vosk wake-word (<45 MB) & Local Fast-Path remain active."
             )
         }
     }
@@ -237,8 +254,9 @@ object LocalBrainEngine {
     ) {
         idleUnloadJob?.cancel()
         if (!autoUnloadEnabled) return
+        val cappedTimeoutMs = clampIdleUnloadMs(timeoutMs)
         idleUnloadJob = lifecycleScope.launch {
-            delay(timeoutMs)
+            delay(cappedTimeoutMs)
             withContext(inferenceDispatcher) {
                 unloadModelLocked()
             }
@@ -259,12 +277,13 @@ object LocalBrainEngine {
         }
 
         val runtimeConfig: LlmRuntimeConfig = HardwareProfiler.getRuntimeConfig(context)
+        val effectiveIdleMs = clampIdleUnloadMs(runtimeConfig.idleUnloadTimeoutMs)
 
         if (llmInference != null && loadedModelPath == modelFile.absolutePath) {
             if (!MemoryManager.getInstance(context).canSafelyRunLlmInference()) {
                 return@withContext null
             }
-            scheduleIdleUnload(prefs.autoUnloadIdleModel, runtimeConfig.idleUnloadTimeoutMs)
+            scheduleIdleUnload(prefs.autoUnloadIdleModel, effectiveIdleMs)
             return@withContext llmInference
         }
 
@@ -275,7 +294,7 @@ object LocalBrainEngine {
             _modelState.value = LocalModelState(
                 status = LocalModelStatus.UNLOADED_IDLE,
                 modelFileName = modelFile.name,
-                detail = "Paused LLM load (low RAM: $avail MB free) — lightweight offline planner active."
+                detail = "Paused LLM load (low RAM: $avail MB free) — Vosk wake-word (<45 MB) & Local Fast-Path active."
             )
             return@withContext null
         }
@@ -288,7 +307,8 @@ object LocalBrainEngine {
         )
 
         return@withContext try {
-            val requestedTokens = if (prefs.enableDeepThinking) runtimeConfig.maxTokens else (runtimeConfig.maxTokens / 2).coerceAtLeast(192)
+            val baseTokens = if (prefs.enableDeepThinking) runtimeConfig.maxTokens else (runtimeConfig.maxTokens / 2).coerceAtLeast(192)
+            val requestedTokens = clampMaxTokens(baseTokens)
             val options = LlmInference.LlmInferenceOptions.builder()
                 .setModelPath(modelFile.absolutePath)
                 .setMaxTokens(requestedTokens)
@@ -301,7 +321,7 @@ object LocalBrainEngine {
                 modelFileName = modelFile.name,
                 detail = "Active (${runtimeConfig.summaryLabel}): ${modelFile.name}"
             )
-            scheduleIdleUnload(prefs.autoUnloadIdleModel, runtimeConfig.idleUnloadTimeoutMs)
+            scheduleIdleUnload(prefs.autoUnloadIdleModel, effectiveIdleMs)
             instance
         } catch (t: Throwable) {
             Log.e(TAG, "Failed to load MediaPipe LlmInference: ${t.message}", t)
@@ -322,7 +342,9 @@ object LocalBrainEngine {
     suspend fun decomposeCommand(
         context: Context,
         userCommand: String,
-        prefs: UserPrefsState
+        prefs: UserPrefsState,
+        sessionContext: String = "",
+        habitContext: String = ""
     ): TaskQueue {
         val heuristicTasks = normalizeTaskQueue(splitCompoundCommandHeuristic(userCommand))
 
@@ -340,7 +362,7 @@ object LocalBrainEngine {
         // Otherwise, if a local MediaPipe LLM model is installed, let it decompose deeply into structured JSON
         val llm = ensureLoadedLlm(context, prefs)
         if (llm != null) {
-            val prompt = buildDecompositionPrompt(userCommand, prefs)
+            val prompt = buildDecompositionPrompt(userCommand, prefs, sessionContext, habitContext)
             val rawResponse = withContext(inferenceDispatcher) {
                 runCatching { llm.generateResponse(prompt).orEmpty() }.getOrDefault("")
             }
@@ -365,6 +387,8 @@ object LocalBrainEngine {
 
     /**
      * Decides the next single atomic UI action for an EXTERNAL app task inside the live ReAct loop.
+     * Supports Command Regenerate by passing [failedNodeIds] and [previousFailureReason] so the
+     * brain produces an alternative path without repeating previously failed node IDs.
      */
     suspend fun decideNextAction(
         context: Context,
@@ -373,41 +397,83 @@ object LocalBrainEngine {
         currentApp: String,
         screenElements: String,
         prefs: UserPrefsState,
+        failedNodeIds: Set<Int> = emptySet(),
+        previousFailureReason: String = "",
+        sessionContext: String = "",
+        habitContext: String = "",
         onStatus: (String) -> Unit = {}
     ): AgentTurnResult {
         val llm = ensureLoadedLlm(context, prefs)
         if (llm != null) {
-            onStatus("Local AI brain screen padh kar agla step soch raha hai…")
-            val prompt = buildReActPrompt(userGoal, stepHistory, currentApp, screenElements, prefs)
+            onStatus(
+                if (failedNodeIds.isNotEmpty() || previousFailureReason.isNotBlank()) {
+                    "Local AI brain alternative UI plan regenerate kar raha hai…"
+                } else {
+                    "Local AI brain screen padh kar agla step soch raha hai…"
+                }
+            )
+            val prompt = buildReActPrompt(
+                userGoal = userGoal,
+                stepHistory = stepHistory,
+                currentApp = currentApp,
+                screenElements = screenElements,
+                prefs = prefs,
+                failedNodeIds = failedNodeIds,
+                previousFailureReason = previousFailureReason,
+                sessionContext = sessionContext,
+                habitContext = habitContext
+            )
             val raw = withContext(inferenceDispatcher) {
                 runCatching { llm.generateResponse(prompt).orEmpty() }.getOrDefault("")
             }
             scheduleIdleUnload(prefs.autoUnloadIdleModel)
             if (raw.isNotBlank()) {
                 val parsed = parseAgentActionJson(raw)
-                if (parsed.action != "FAIL" || raw.contains("FAIL", ignoreCase = true)) {
+                val repeatsFailedNode = parsed.id > 0 && parsed.id in failedNodeIds &&
+                    parsed.action in setOf("CLICK_ID", "LONG_CLICK_ID", "TYPE_ID", "CLEAR_AND_TYPE_ID")
+                if (!repeatsFailedNode && (parsed.action != "FAIL" || raw.contains("FAIL", ignoreCase = true))) {
                     return AgentTurnResult.Success(parsed, usedLocalLlm = true)
                 }
             }
         }
 
-        onStatus("Offline ReAct screen matcher agla step choose kar raha hai…")
-        val fallback = decideHeuristicFallbackAction(userGoal, stepHistory, currentApp, screenElements)
+        onStatus(
+            if (failedNodeIds.isNotEmpty()) {
+                "Offline ReAct planner alternative step regenerate kar raha hai…"
+            } else {
+                "Offline ReAct screen matcher agla step choose kar raha hai…"
+            }
+        )
+        val fallback = decideHeuristicFallbackAction(
+            userGoal = userGoal,
+            stepHistory = stepHistory,
+            currentApp = currentApp,
+            screenElements = screenElements,
+            failedNodeIds = failedNodeIds,
+            previousFailureReason = previousFailureReason
+        )
         return AgentTurnResult.Success(sanitizeAgentAction(fallback), usedLocalLlm = false)
     }
 
-    internal fun buildDecompositionPrompt(userCommand: String, prefs: UserPrefsState): String = """
+    internal fun buildDecompositionPrompt(
+        userCommand: String,
+        prefs: UserPrefsState,
+        sessionContext: String = "",
+        habitContext: String = ""
+    ): String = """
 You are OmniVoice Offline Android Task Planner. Convert the Hinglish/Hindi/English command into a strict JSON array of atomic tasks.
 Output ONLY a raw JSON array (no markdown, no commentary).
 
 Allowed actions:
-TORCH_ON, TORCH_OFF, SET_ALARM, VOLUME, WIFI, BLUETOOTH, BATTERY, READ_NOTIFICATIONS, OPEN_PDF, READ_PDF, DOWNLOAD_FILE, OPEN_APP, CALL, PLAY_SONG, SEND_MESSAGE, DELETE, PAYMENT, EXTERNAL_LOOP.
+TORCH_ON, TORCH_OFF, SET_ALARM, VOLUME, WIFI, BLUETOOTH, BATTERY, READ_NOTIFICATIONS, OPEN_PDF, READ_PDF, DOWNLOAD_FILE, OPEN_APP, CALL, PLAY_SONG, SEND_MESSAGE, DELETE, LOCK_SCREEN, POWER_MENU, PAYMENT, EXTERNAL_LOOP.
 
 Rules:
 1. Always move PLAY_SONG to the LAST item in the array (strict no-break music rule).
-2. Set "requires_ok":true for CALL, SEND_MESSAGE, DELETE, or PAYMENT.
+2. Set "requires_ok":true for CALL, SEND_MESSAGE, DELETE, LOCK_SCREEN, or PAYMENT.
 3. For YouTube "most viewed", include "sort":"most_viewed".
 4. User Context: ${prefs.asPromptContext()}
+5. Session Memory: ${sessionContext.ifBlank { "None" }}
+6. Learned Habits: ${habitContext.ifBlank { "Default" }}
 
 Examples:
 Input: "torch band karo aur 6 baje alarm lagao"
@@ -426,33 +492,44 @@ Input: "$userCommand"
 Output:
 """.trimIndent()
 
-    private fun buildReActPrompt(
+    internal fun buildReActPrompt(
         userGoal: String,
         stepHistory: List<String>,
         currentApp: String,
         screenElements: String,
-        prefs: UserPrefsState
+        prefs: UserPrefsState,
+        failedNodeIds: Set<Int> = emptySet(),
+        previousFailureReason: String = "",
+        sessionContext: String = "",
+        habitContext: String = ""
     ): String {
         val recentHistory = if (stepHistory.isEmpty()) {
             "(No previous steps)"
         } else {
             stepHistory.takeLast(8).mapIndexed { i, s -> "${i + 1}. $s" }.joinToString("\n")
         }
+        val regenBlock = if (failedNodeIds.isNotEmpty() || previousFailureReason.isNotBlank()) {
+            "\n- REGENERATE CONSTRAINT: Previous attempt failed (${previousFailureReason.ifBlank { "screen unchanged" }}). NEVER repeat node IDs: ${failedNodeIds.sorted().joinToString(",")}. Choose a different element, CLICK_NTH_ITEM, SCROLL_DOWN, or BACK."
+        } else {
+            ""
+        }
         return """
-You are OmniVoice Offline Android Agent. Look at the numbered UI screen elements and return ONE atomic JSON action.
+You are OmniVoice Universal Offline Android Agent. Look at the numbered UI screen elements and return ONE atomic JSON action.
 Return ONLY raw JSON:
-{"action":"OPEN_APP|OPEN_URL|CLICK_ID|LONG_CLICK_ID|TYPE_ID|CLEAR_AND_TYPE_ID|SCROLL_DOWN|SCROLL_UP|BACK|WAIT|ASK_OK|DONE|FAIL","id":-1,"value":"","press_enter":false,"speak":"","reason":""}
+{"action":"OPEN_APP|OPEN_URL|CLICK_ID|CLICK_NTH_ITEM|LONG_CLICK_ID|TYPE_ID|CLEAR_AND_TYPE_ID|SCROLL_DOWN|SCROLL_UP|SWIPE_LEFT|SWIPE_RIGHT|BACK|HOME|RECENTS|NOTIFICATIONS|LOCK_SCREEN|POWER_MENU|WAIT|ASK_OK|DONE|FAIL","id":-1,"value":"","press_enter":false,"speak":"","reason":""}
 
 RULES:
-- NEVER click Send, Call, Delete, or Pay without first returning action="ASK_OK" with speak="[Action] karu? OK boliye".
+- NEVER click Send, Call, Delete, Lock Screen, or Pay without first returning action="ASK_OK" with speak="[Action] karu? OK boliye".
 - If a music/video starts playing, immediately return {"action":"DONE","speak":"","reason":"Playback started with no-break rule"} with EMPTY speak "".
 - If a Skip/Dismiss ad button is visible, click it.
 - User Context: ${prefs.asPromptContext()}
+- Session Memory: ${sessionContext.ifBlank { "None" }}
+- Learned Habits: ${habitContext.ifBlank { "Default" }}$regenBlock
 - Current App: $currentApp
 - History:
 $recentHistory
-- Screen Elements:
-${screenElements.take(1_800)}
+- Screen Elements (max 30 nodes):
+${screenElements.take(1_500)}
 
 GOAL: $userGoal
 JSON:
@@ -599,6 +676,28 @@ JSON:
                 value = clause,
                 rawClause = clause,
                 requiresOk = true
+            )
+        }
+
+        // 5b. Lock Screen (Mandatory Safety Gate) & Power Menu
+        if (lower.contains("phone lock") || lower.contains("screen lock") || lower.contains("lock screen") || lower.contains("lock phone")) {
+            return PlannedTask(
+                id = id,
+                type = PlannedTaskType.INTERNAL,
+                action = "LOCK_SCREEN",
+                value = clause,
+                rawClause = clause,
+                requiresOk = true
+            )
+        }
+        if (lower.contains("power menu") || lower.contains("power dialog")) {
+            return PlannedTask(
+                id = id,
+                type = PlannedTaskType.INTERNAL,
+                action = "POWER_MENU",
+                value = clause,
+                rawClause = clause,
+                requiresOk = false
             )
         }
 
@@ -802,28 +901,41 @@ JSON:
      * Lightweight offline ReAct fallback when no MediaPipe .task model is installed yet.
      * Matches goal keywords directly against the live numbered screen map (`[1] [BTN] Search`).
      */
-    private fun decideHeuristicFallbackAction(
+    internal fun decideHeuristicFallbackAction(
         userGoal: String,
         stepHistory: List<String>,
         currentApp: String,
-        screenElements: String
+        screenElements: String,
+        failedNodeIds: Set<Int> = emptySet(),
+        previousFailureReason: String = ""
     ): AgentAction {
         val lowerGoal = userGoal.lowercase(Locale.ROOT)
-
-        // 1. Auto-dismiss ads/popups first
         val lines = screenElements.lines().filter { it.startsWith("[") }
+
+        // 1. Auto-dismiss ads/popups first (skip any previously failed ID)
         for (line in lines) {
             val l = line.lowercase(Locale.ROOT)
             if (l.contains("skip ad") || l.contains("skip ads") || l.contains("] [btn] dismiss")) {
                 val id = parseLineId(line)
-                if (id > 0) {
+                if (id > 0 && id !in failedNodeIds) {
                     return AgentAction("CLICK_ID", id = id, reason = "Skip popup/ad")
                 }
             }
         }
 
+        // 1b. Direct Nth-item click (e.g., "play 1st video", "open 2nd file", "click 3rd result")
+        val nthIdx = com.example.service.VoiceUiCommandParser.extractNthItemIndex(lowerGoal)
+        if (nthIdx != null && stepHistory.none { it.contains("CLICK_NTH_ITEM($nthIdx)") }) {
+            return AgentAction(
+                action = "CLICK_NTH_ITEM",
+                id = nthIdx,
+                value = nthIdx.toString(),
+                reason = "Open item #$nthIdx"
+            )
+        }
+
         // 2. Step 1: Launch target app or Chrome/YouTube URL if mentioned and not yet opened
-        if (stepHistory.isEmpty()) {
+        if (stepHistory.isEmpty() && failedNodeIds.isEmpty()) {
             if (lowerGoal.contains("youtube") && (lowerGoal.contains("most viewed") || lowerGoal.contains("chrome"))) {
                 val cleanQ = lowerGoal
                     .replace("youtube", "")
@@ -854,11 +966,12 @@ JSON:
             }
         }
 
-        // 3. Enforce ASK_OK before clicking Send / Delete / Pay if not already confirmed
+        // 3. Enforce ASK_OK before clicking Send / Delete / Pay / Lock Screen if not already confirmed
         val alreadyConfirmed = stepHistory.any { it.contains("User confirmed: OK", ignoreCase = true) }
         val isRiskyGoal = lowerGoal.contains("delete") || lowerGoal.contains("send") ||
-            lowerGoal.contains("bhej") || lowerGoal.contains("pay") || lowerGoal.contains("paise")
-        if (isRiskyGoal && !alreadyConfirmed && stepHistory.size >= 1) {
+            lowerGoal.contains("bhej") || lowerGoal.contains("pay") || lowerGoal.contains("paise") ||
+            lowerGoal.contains("lock screen") || lowerGoal.contains("phone lock")
+        if (isRiskyGoal && !alreadyConfirmed && (stepHistory.size >= 1 || lowerGoal.contains("lock"))) {
             return AgentAction(
                 action = "ASK_OK",
                 speak = "$userGoal karu? OK boliye.",
@@ -866,20 +979,34 @@ JSON:
             )
         }
 
-        // 4. Match goal tokens against visible [ID] elements on screen
-        val stopWords = setOf("open", "khol", "kholo", "karo", "kar", "par", "me", "mein", "ko", "se", "aur", "and", "the", "app")
+        // 4. Match goal tokens against visible [ID] elements on screen, STRICTLY excluding failedNodeIds
+        val stopWords = setOf("open", "khol", "kholo", "karo", "kar", "par", "me", "mein", "ko", "se", "aur", "and", "the", "app", "in")
         val tokens = lowerGoal.split(Regex("\\s+")).filter { it.length >= 3 && it !in stopWords }
         for (line in lines) {
             val l = line.lowercase(Locale.ROOT)
             val id = parseLineId(line)
-            if (id <= 0) continue
+            if (id <= 0 || id in failedNodeIds) continue
             if (tokens.any { l.contains(it) } && stepHistory.none { it.contains("CLICK_ID($id)") }) {
                 return AgentAction(
                     action = "CLICK_ID",
                     id = id,
-                    reason = "Tap matching element $id"
+                    reason = if (failedNodeIds.isNotEmpty()) {
+                        "Regenerated alternative element $id (avoiding failed ${failedNodeIds.joinToString(",")})"
+                    } else {
+                        "Tap matching element $id"
+                    }
                 )
             }
+        }
+
+        // 4b. When regenerating after failure and no matching element is visible, scroll down to reveal alternatives
+        if ((failedNodeIds.isNotEmpty() || previousFailureReason.isNotBlank()) &&
+            stepHistory.none { it.contains("SCROLL_DOWN") }
+        ) {
+            return AgentAction(
+                action = "SCROLL_DOWN",
+                reason = "Regenerate fallback: scroll to reveal alternative UI elements"
+            )
         }
 
         // 5. If we already performed at least 1 step and no further match is obvious, finish gracefully

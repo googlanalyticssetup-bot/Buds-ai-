@@ -15,11 +15,15 @@ import com.example.brain.MemoryManager
 import com.example.brain.MemoryPressureLevel
 import com.example.brain.MemoryUsageLogger
 import com.example.brain.PlannedTaskType
+import com.example.brain.SessionMemory
 import com.example.music.MediaControlAction
 import com.example.music.MusicCommandParser
 import com.example.music.MusicIntent
 import com.example.music.MusicSource
+import com.example.routines.HabitAssessmentEngine
+import com.example.routines.TimeOfDayBucket
 import com.example.service.ExtractedScreenText
+import com.example.service.OmniAccessibilityService
 import com.example.service.ScopedResourceTracker
 import com.example.service.ScrollDirection
 import com.example.service.VoiceUiAction
@@ -28,9 +32,16 @@ import com.example.setup.HardwareProfiler
 import com.example.setup.LocalModelTier
 import com.example.setup.QuantizationLevel
 import com.example.speech.VoskSpeechService
+import com.example.ui.downloadStatusLabel
 import com.example.ui.normalizeMicRms
+import com.example.ui.overallDownloadProgress
+import com.example.ui.overallReadinessSummary
+import com.omnivoice.agent.service.DefaultAssistantEnforcer
 import com.omnivoice.agent.service.WakeWordService
+import com.omnivoice.agent.setup.AssetDownloadState
 import com.omnivoice.agent.setup.DownloadCenter
+import com.omnivoice.agent.setup.DownloadCenterState
+import com.omnivoice.agent.setup.DownloadStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -92,18 +103,29 @@ class OmniVoiceCoreUnitTest {
 
     @Test
     fun hardwareProfiler_selectsSafeQuantizedTierByRam() {
+        // 4 GB RAM Optimization Rule: strictly locked to Gemma-3-1B-INT4 (~550 MB) or Qwen2.5-1.5B-Q4 (~950 MB)
         assertEquals(LocalModelTier.GEMMA_3_1B_INT4, HardwareProfiler.recommendTier(2.0))
         assertEquals(LocalModelTier.GEMMA_3_1B_INT4, HardwareProfiler.recommendTier(3.0))
         assertEquals(LocalModelTier.GEMMA_3_1B_INT4, HardwareProfiler.recommendTier(3.5))
         assertEquals(LocalModelTier.QWEN_2_5_1_5B_INT4, HardwareProfiler.recommendTier(4.0))
         assertEquals(LocalModelTier.QWEN_2_5_1_5B_INT4, HardwareProfiler.recommendTier(5.5))
-        assertEquals(LocalModelTier.QWEN_2_5_3B_INT4, HardwareProfiler.recommendTier(6.0))
-        assertEquals(LocalModelTier.QWEN_2_5_3B_INT4, HardwareProfiler.recommendTier(8.0))
+        assertEquals(LocalModelTier.QWEN_2_5_1_5B_INT4, HardwareProfiler.recommendTier(6.0))
+        assertEquals(LocalModelTier.QWEN_2_5_1_5B_INT4, HardwareProfiler.recommendTier(8.0))
+
+        assertEquals(
+            listOf(LocalModelTier.GEMMA_3_1B_INT4, LocalModelTier.QWEN_2_5_1_5B_INT4),
+            HardwareProfiler.ALLOWED_4GB_LOCKED_TIERS
+        )
+        assertEquals(LocalModelTier.GEMMA_3_1B_INT4, HardwareProfiler.enforceAllowedTier(LocalModelTier.GEMMA_3_1B_INT4))
+        assertEquals(LocalModelTier.QWEN_2_5_1_5B_INT4, HardwareProfiler.enforceAllowedTier(LocalModelTier.QWEN_2_5_1_5B_INT4))
+        assertEquals(LocalModelTier.QWEN_2_5_1_5B_INT4, HardwareProfiler.enforceAllowedTier(LocalModelTier.QWEN_2_5_3B_INT4))
+        assertEquals("~550 MB", LocalModelTier.GEMMA_3_1B_INT4.sizeLabel)
+        assertEquals("~950 MB", LocalModelTier.QWEN_2_5_1_5B_INT4.sizeLabel)
     }
 
     @Test
     fun hardwareProfiler_buildsStableQuantizationConfigFromRamAndCpuCores() {
-        // 1. Low-end 3 GB / 4-core phone -> INT4 Ultra-Lite, 2 threads, 256 tokens, no GPU
+        // 1. Low-end 3 GB / 4-core phone -> INT4 Ultra-Lite, Gemma-3-1B-INT4, 256 tokens, 30 UI nodes, 45s unload
         val lowEnd = HardwareProfiler.buildLlmRuntimeConfig(
             totalRamGb = 3.0,
             availableRamMb = 950L,
@@ -112,6 +134,7 @@ class OmniVoiceCoreUnitTest {
         assertEquals(QuantizationLevel.INT4_ULTRA_LITE, lowEnd.quantizationLevel)
         assertEquals(LocalModelTier.GEMMA_3_1B_INT4, lowEnd.recommendedTier)
         assertEquals(256, lowEnd.maxTokens)
+        assertEquals(30, lowEnd.maxUiMapNodes)
         assertEquals(2, lowEnd.inferenceThreads)
         assertEquals(45_000L, lowEnd.idleUnloadTimeoutMs)
         assertFalse(lowEnd.preferGpuDelegate)
@@ -124,9 +147,12 @@ class OmniVoiceCoreUnitTest {
         )
         assertEquals(QuantizationLevel.INT4_ULTRA_LITE, tightAvailRam.quantizationLevel)
         assertEquals(LocalModelTier.GEMMA_3_1B_INT4, tightAvailRam.recommendedTier)
+        assertEquals(30, tightAvailRam.maxUiMapNodes)
+        assertTrue(tightAvailRam.maxTokens <= 384)
+        assertTrue(tightAvailRam.idleUnloadTimeoutMs <= 60_000L)
         assertFalse(tightAvailRam.preferGpuDelegate)
 
-        // 3. Mid-range 4 GB / 8-core phone with healthy 1.3 GB free -> INT4 Balanced
+        // 3. 4 GB / 8-core phone with healthy 1.3 GB free -> INT4 Balanced locked to Qwen2.5-1.5B-Q4, 384 maxTokens, 60s unload
         val midRange = HardwareProfiler.buildLlmRuntimeConfig(
             totalRamGb = 4.0,
             availableRamMb = 1_300L,
@@ -134,23 +160,31 @@ class OmniVoiceCoreUnitTest {
         )
         assertEquals(QuantizationLevel.INT4_BALANCED, midRange.quantizationLevel)
         assertEquals(LocalModelTier.QWEN_2_5_1_5B_INT4, midRange.recommendedTier)
-        assertEquals(512, midRange.maxTokens)
+        assertEquals(384, midRange.maxTokens)
+        assertEquals(30, midRange.maxUiMapNodes)
         assertEquals(4, midRange.inferenceThreads)
+        assertEquals(60_000L, midRange.idleUnloadTimeoutMs)
         assertFalse(midRange.preferGpuDelegate)
 
-        // 4. Flagship 8 GB / 8-core phone with 3.2 GB free -> INT8 High-Precision + GPU delegate
+        // 4. Even on 8 GB / 8-core phones, 4 GB RAM Optimization Rule enforces hard caps
         val highEnd = HardwareProfiler.buildLlmRuntimeConfig(
             totalRamGb = 8.0,
             availableRamMb = 3_200L,
             cpuCores = 8
         )
-        assertEquals(QuantizationLevel.INT8_HIGH_PRECISION, highEnd.quantizationLevel)
-        assertEquals(LocalModelTier.QWEN_2_5_3B_INT4, highEnd.recommendedTier)
-        assertEquals(768, highEnd.maxTokens)
-        assertEquals(4, highEnd.inferenceThreads)
-        assertTrue(highEnd.preferGpuDelegate)
+        assertEquals(QuantizationLevel.INT4_BALANCED, highEnd.quantizationLevel)
+        assertEquals(LocalModelTier.QWEN_2_5_1_5B_INT4, highEnd.recommendedTier)
+        assertEquals(384, highEnd.maxTokens)
+        assertEquals(30, highEnd.maxUiMapNodes)
+        assertEquals(60_000L, highEnd.idleUnloadTimeoutMs)
+        assertFalse(highEnd.preferGpuDelegate)
 
-        // 5. CPU core detection always returns >= 1
+        // 5. Verify AccessibilityService UI map cap & LocalBrainEngine runtime clamps
+        assertEquals(30, OmniAccessibilityService.MAX_SUMMARY_NODES)
+        assertEquals(384, LocalBrainEngine.MAX_TOKENS_CAP)
+        assertEquals(60_000L, LocalBrainEngine.IDLE_UNLOAD_DELAY_MS)
+        assertEquals(384, LocalBrainEngine.clampMaxTokens(768))
+        assertEquals(60_000L, LocalBrainEngine.clampIdleUnloadMs(180_000L))
         assertTrue(HardwareProfiler.detectCpuCores() >= 1)
     }
 
@@ -696,5 +730,219 @@ class OmniVoiceCoreUnitTest {
         )
         assertFalse(screenText.isEmpty)
         assertEquals("Screen par dikh raha hai: WhatsApp, Hello World, Send", screenText.toSpokenSummary())
+    }
+
+    @Test
+    fun downloadCenterScreen_computesStatusLabelsAndCombinedProgress() {
+        assertEquals("Not Installed", downloadStatusLabel(DownloadStatus.NOT_INSTALLED, 0))
+        assertEquals("Downloading 42%", downloadStatusLabel(DownloadStatus.DOWNLOADING, 42))
+        assertEquals("Paused (60%)", downloadStatusLabel(DownloadStatus.PAUSED, 60))
+        assertEquals("Unpacking Model…", downloadStatusLabel(DownloadStatus.UNPACKING, 95))
+        assertEquals("Installed & Ready", downloadStatusLabel(DownloadStatus.READY, 100))
+
+        val emptyState = DownloadCenterState()
+        assertEquals(0f, overallDownloadProgress(emptyState), 0.001f)
+        assertEquals("Offline Setup Required (0/2 Ready)", overallReadinessSummary(emptyState))
+
+        val activeState = DownloadCenterState(
+            speechPack = AssetDownloadState(status = DownloadStatus.READY, progressPercent = 100),
+            localLlm = AssetDownloadState(status = DownloadStatus.DOWNLOADING, progressPercent = 50)
+        )
+        assertEquals(0.75f, overallDownloadProgress(activeState), 0.001f)
+        assertEquals("Downloading in Background (1/2 Ready)", overallReadinessSummary(activeState))
+
+        val readyState = DownloadCenterState(
+            speechPack = AssetDownloadState(status = DownloadStatus.READY, progressPercent = 100),
+            localLlm = AssetDownloadState(status = DownloadStatus.READY, progressPercent = 100)
+        )
+        assertEquals(1f, overallDownloadProgress(readyState), 0.001f)
+        assertEquals("All Offline Engines Ready (2/2)", overallReadinessSummary(readyState))
+    }
+
+    @Test
+    fun defaultAssistantEnforcer_plansBootRestoreAndBuildsShizukuCommands() {
+        // 1. OEM reset assistant after reboot while user lock is ON -> notify restore & restart enabled services
+        val resetAfterReboot = DefaultAssistantEnforcer.evaluateBootRestorationPlan(
+            keepDefaultAssistantLocked = true,
+            isCurrentlyDefaultAssistant = false,
+            wakeWordWanted = true,
+            floatingOrbWanted = true,
+            hasOverlayPermission = true
+        )
+        assertTrue(resetAfterReboot.shouldNotifyRestoreAssistant)
+        assertTrue(resetAfterReboot.shouldStartWakeWord)
+        assertTrue(resetAfterReboot.shouldStartFloatingOrb)
+
+        // 2. Assistant still intact after reboot -> no nag notification, still restores services
+        val stillActive = DefaultAssistantEnforcer.evaluateBootRestorationPlan(
+            keepDefaultAssistantLocked = true,
+            isCurrentlyDefaultAssistant = true,
+            wakeWordWanted = true,
+            floatingOrbWanted = true,
+            hasOverlayPermission = false
+        )
+        assertFalse(stillActive.shouldNotifyRestoreAssistant)
+        assertTrue(stillActive.shouldStartWakeWord)
+        assertFalse(stillActive.shouldStartFloatingOrb)
+
+        // 3. User turned OFF persistence lock -> never nags even if assistant isn't set
+        val userDisabled = DefaultAssistantEnforcer.evaluateBootRestorationPlan(
+            keepDefaultAssistantLocked = false,
+            isCurrentlyDefaultAssistant = false,
+            wakeWordWanted = false,
+            floatingOrbWanted = false,
+            hasOverlayPermission = true
+        )
+        assertFalse(userDisabled.shouldNotifyRestoreAssistant)
+        assertFalse(userDisabled.shouldStartWakeWord)
+        assertFalse(userDisabled.shouldStartFloatingOrb)
+
+        // 4. Shizuku / ADB lock commands include both ASSISTANT and optional HOME roles
+        val assistantOnly = DefaultAssistantEnforcer.buildShizukuLockCommands(
+            packageName = "com.aistudio.omnivoice.qvxkpm",
+            includeDefaultLauncher = false
+        )
+        assertTrue(assistantOnly.contains("cmd role add-role-holder android.app.role.ASSISTANT com.aistudio.omnivoice.qvxkpm"))
+        assertTrue(assistantOnly.contains("OmniVoiceInteractionService"))
+        assertTrue(assistantOnly.contains("OmniRecognitionService"))
+        assertFalse(assistantOnly.contains("android.app.role.HOME"))
+
+        val withLauncher = DefaultAssistantEnforcer.buildShizukuLockCommands(
+            packageName = "com.aistudio.omnivoice.qvxkpm",
+            includeDefaultLauncher = true
+        )
+        assertTrue(withLauncher.contains("cmd role add-role-holder android.app.role.HOME com.aistudio.omnivoice.qvxkpm"))
+    }
+
+    @Test
+    fun sessionMemory_tracksSixTurnWindowEnrichesCrossAppFollowUpsAndResetsOnInactivity() {
+        var now = 1_000_000L
+        val memory = SessionMemory(clock = { now })
+
+        // 1. YouTube multi-turn chain without repeating app name
+        memory.recordTurn("Open YouTube", resolvedApp = "YouTube")
+        assertEquals("In YouTube, Search kesariya song", memory.enrichFollowUpCommand("Search kesariya song"))
+        memory.recordTurn("Search kesariya song")
+        assertEquals("In YouTube, Play 1st video", memory.enrichFollowUpCommand("Play 1st video"))
+
+        // 2. My Files rename chain using remembered query/item
+        memory.recordTurn("Open My Files", resolvedApp = "My Files")
+        memory.recordTurn("Search document", query = "document")
+        assertEquals("In My Files, rename document to buy from", memory.enrichFollowUpCommand("Rename to buy from"))
+
+        // 3. WhatsApp follow-up send
+        memory.recordTurn("Open WhatsApp", resolvedApp = "WhatsApp")
+        assertEquals("In WhatsApp, click send message", memory.enrichFollowUpCommand("Send"))
+
+        // 4. Sliding window caps at 6 turns
+        repeat(5) { idx -> memory.recordTurn("Turn $idx") }
+        assertEquals(SessionMemory.MAX_TURNS, memory.state.value.turns.size)
+
+        // 5. Explicit reset & regenerate phrase detection
+        assertTrue(memory.isResetCommand("new task"))
+        assertTrue(memory.isResetCommand("fresh start"))
+        assertTrue(memory.isRegenerateCommand("Regenerate"))
+        assertTrue(memory.isRegenerateCommand("galat hai"))
+
+        // 6. Auto-reset after 3 minutes (180,000 ms) of inactivity
+        now += SessionMemory.INACTIVITY_RESET_MS + 5_000L
+        assertTrue(memory.checkInactivityExpiry())
+        assertTrue(memory.state.value.turns.isEmpty())
+        assertEquals("", memory.state.value.lastApp)
+    }
+
+    @Test
+    fun habitAssessmentEngine_learnsLocalPreferencesAndRoundTripsJson() {
+        val storage = HabitAssessmentEngine.InMemoryHabitStorage()
+        val engine = HabitAssessmentEngine(storage)
+
+        engine.observeCommand("YouTube par kesariya song play karo", resolvedApp = "YouTube", hourOfDay = 8)
+        engine.observeCommand("YouTube par lo-fi music chalao", resolvedApp = "YouTube", hourOfDay = 9)
+        engine.observeCommand("Drive se physics PDF kholo", resolvedApp = "Drive", hourOfDay = 10)
+        engine.observeCommand("Telegram par Rahul ko message bhejo", resolvedApp = "Telegram", hourOfDay = 15)
+        engine.observeCommand("Phone lock karo", resolvedApp = "", hourOfDay = 23)
+
+        val snap = engine.profile.value
+        assertEquals("YouTube", snap.preferredMusicSource)
+        assertEquals("Drive", snap.preferredPdfApp)
+        assertEquals("Telegram", snap.preferredChatApp)
+        assertEquals(3, snap.morningCommands)
+        assertEquals(1, snap.daytimeCommands)
+        assertEquals(1, snap.nightCommands)
+        assertEquals(TimeOfDayBucket.MORNING_STUDY, TimeOfDayBucket.fromHour(8))
+        assertEquals(TimeOfDayBucket.DAYTIME_WORK, TimeOfDayBucket.fromHour(15))
+        assertEquals(TimeOfDayBucket.NIGHT_SLEEP, TimeOfDayBucket.fromHour(23))
+        assertEquals("play tum hi ho on YouTube", engine.applyLearnedPreferenceIfOmitted("play tum hi ho"))
+
+        // Verify 100% local JSON persistence round-trip
+        val restored = HabitAssessmentEngine(storage).profile.value
+        assertEquals("YouTube", restored.preferredMusicSource)
+        assertEquals("Drive", restored.preferredPdfApp)
+        assertEquals("Telegram", restored.preferredChatApp)
+        assertEquals(5, restored.totalObservedCommands)
+        assertEquals(2, restored.appUsageCounts["YouTube"])
+    }
+
+    @Test
+    fun voiceUiCommandParser_parsesNthItemLockScreenAndPowerMenu() {
+        assertEquals(VoiceUiAction.ClickNthItem(1), VoiceUiCommandParser.parse("open 1st video"))
+        assertEquals(VoiceUiAction.ClickNthItem(2), VoiceUiCommandParser.parse("open 2nd file"))
+        assertEquals(VoiceUiAction.ClickNthItem(3), VoiceUiCommandParser.parse("click 3rd result"))
+        assertEquals(VoiceUiAction.ClickNthItem(1), VoiceUiCommandParser.parse("pehla video chalao"))
+        assertEquals(VoiceUiAction.ClickNthItem(2), VoiceUiCommandParser.parse("doosra pdf kholo"))
+        assertEquals(VoiceUiAction.LockScreen, VoiceUiCommandParser.parse("phone lock karo"))
+        assertEquals(VoiceUiAction.LockScreen, VoiceUiCommandParser.parse("screen lock"))
+        assertEquals(VoiceUiAction.OpenPowerMenu, VoiceUiCommandParser.parse("power menu kholo"))
+    }
+
+    @Test
+    fun localBrainEngine_enforcesLockScreenGateAndRegeneratesWithoutRepeatingFailedId() {
+        // 1. LOCK_SCREEN enforces mandatory Safety Gate
+        val lockTasks = LocalBrainEngine.normalizeTaskQueue(
+            LocalBrainEngine.splitCompoundCommandHeuristic("phone lock karo")
+        )
+        assertEquals(1, lockTasks.size)
+        assertEquals("LOCK_SCREEN", lockTasks.first().action)
+        assertTrue(lockTasks.first().requiresOk)
+
+        // 2. Command Regenerate excludes failed node ID and selects alternative element
+        val screenMap = """
+            [1] [BTN] Back
+            [2] [ITEM] Physics Notes.pdf
+            [3] [BTN] More options
+            [4] [ITEM] Physics Syllabus.pdf
+        """.trimIndent()
+
+        val firstTry = LocalBrainEngine.decideHeuristicFallbackAction(
+            userGoal = "Open physics pdf",
+            stepHistory = listOf("OPEN_APP(My Files)"),
+            currentApp = "com.sec.android.app.myfiles",
+            screenElements = screenMap,
+            failedNodeIds = emptySet()
+        )
+        assertEquals("CLICK_ID", firstTry.action)
+        assertEquals(2, firstTry.id)
+
+        val regenerated = LocalBrainEngine.decideHeuristicFallbackAction(
+            userGoal = "Open physics pdf",
+            stepHistory = listOf("OPEN_APP(My Files)", "CLICK_ID(2) -> failed"),
+            currentApp = "com.sec.android.app.myfiles",
+            screenElements = screenMap,
+            failedNodeIds = setOf(2),
+            previousFailureReason = "CLICK_ID(2) left screen unchanged"
+        )
+        assertEquals("CLICK_ID", regenerated.action)
+        assertEquals(4, regenerated.id)
+
+        // 3. If all matching IDs failed, regenerate scrolls down instead of repeating failed IDs
+        val scrollFallback = LocalBrainEngine.decideHeuristicFallbackAction(
+            userGoal = "Open physics pdf",
+            stepHistory = listOf("OPEN_APP(My Files)"),
+            currentApp = "com.sec.android.app.myfiles",
+            screenElements = screenMap,
+            failedNodeIds = setOf(2, 4),
+            previousFailureReason = "Both matches failed"
+        )
+        assertEquals("SCROLL_DOWN", scrollFallback.action)
     }
 }

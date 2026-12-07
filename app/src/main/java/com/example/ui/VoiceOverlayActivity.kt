@@ -1,10 +1,13 @@
 package com.example.ui
 
 import android.Manifest
+import android.app.KeyguardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -51,11 +54,14 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.BrightnessAuto
 import androidx.compose.material.icons.outlined.Language
+import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.PlaylistPlay
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
@@ -94,6 +100,7 @@ import com.example.R
 import com.example.actions.ExecutionTier
 import com.example.brain.OmniCommandCoordinator
 import com.example.brain.PendingSafetyAction
+import com.example.brain.SessionMemory
 import com.example.brain.StepProgressState
 import com.example.brain.TaskQueueRunner
 import com.example.brain.VoiceSessionUiState
@@ -127,15 +134,21 @@ class VoiceOverlayActivity : ComponentActivity() {
     private lateinit var prefsRepository: UserPreferencesRepository
     private var preferGoogleOfflineStt: Boolean = true
     private var launchedFromWakeWord: Boolean = false
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var lockScreenGuidanceText: String = ""
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        configureLockScreenWakeAndDismiss()
         applyGlassBackdropBlurIfSupported()
 
         prefsRepository = UserPreferencesRepository(this)
         preferGoogleOfflineStt = intent?.getBooleanExtra(EXTRA_USE_GOOGLE_OFFLINE_STT, true) ?: true
         launchedFromWakeWord = intent?.getBooleanExtra(EXTRA_FROM_WAKE_WORD, false) ?: false
+        if (launchedFromWakeWord) {
+            acquireBriefWakeLock()
+        }
 
         coordinator = OmniCommandCoordinator(
             context = this,
@@ -174,10 +187,13 @@ class VoiceOverlayActivity : ComponentActivity() {
             OmniVoiceTheme(themeMode = themeMode) {
                 val baseUiState by coordinator.uiState.collectAsStateWithLifecycle()
                 val queueState by TaskQueueRunner.queueState.collectAsStateWithLifecycle()
-                val uiState = remember(baseUiState, queueState) {
+                val sessionSnapshot by SessionMemory.shared.state.collectAsStateWithLifecycle()
+                val uiState = remember(baseUiState, queueState, sessionSnapshot) {
+                    val liveContext = sessionSnapshot.activeContextLabel
                     val gate = queueState.pendingGate
                     when {
                         gate != null -> baseUiState.copy(
+                            activeContextLabel = liveContext,
                             activeTier = ExecutionTier.SAFETY_GATE,
                             transcript = queueState.originalCommand.ifBlank { gate.reason },
                             statusResponse = gate.prompt,
@@ -190,6 +206,7 @@ class VoiceOverlayActivity : ComponentActivity() {
                             )
                         )
                         queueState.isRunning -> baseUiState.copy(
+                            activeContextLabel = liveContext,
                             isProcessing = true,
                             activeTier = ExecutionTier.TASK_QUEUE,
                             statusResponse = queueState.statusMessage,
@@ -199,7 +216,7 @@ class VoiceOverlayActivity : ComponentActivity() {
                                 description = queueState.statusMessage
                             )
                         )
-                        else -> baseUiState
+                        else -> baseUiState.copy(activeContextLabel = liveContext)
                     }
                 }
 
@@ -283,6 +300,7 @@ class VoiceOverlayActivity : ComponentActivity() {
                 GlassmorphicVoiceOverlay(
                     state = uiState,
                     themeMode = themeMode,
+                    lockScreenNote = lockScreenGuidanceText,
                     onCycleTheme = {
                         val nextMode = when (themeMode) {
                             AppThemeMode.SYSTEM -> AppThemeMode.LIGHT
@@ -321,6 +339,32 @@ class VoiceOverlayActivity : ComponentActivity() {
                         speechManager?.stopListening()
                         coordinator.cancelPendingSafetyAction()
                     },
+                    onOkCapsuleAction = {
+                        speechManager?.stopListening()
+                        if (uiState.pendingSafetyAction != null) {
+                            coordinator.confirmPendingSafetyAction()
+                        } else if (hasMicPermission) {
+                            speechManager?.startListening(
+                                languageCode = uiState.languageCode,
+                                playHapticCue = true,
+                                preferGoogleOfflineStt = preferGoogleOfflineStt
+                            )
+                        } else {
+                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    },
+                    onRegenerateAction = {
+                        speechManager?.stopListening()
+                        coordinator.regenerateLastCommand(autoDismissOnUiAutomation = true)
+                    },
+                    onStopCapsuleAction = {
+                        speechManager?.stopListening()
+                        speechManager?.stopSpeaking()
+                        coordinator.cancelActiveTask()
+                    },
+                    onResetContext = {
+                        coordinator.resetSessionContext()
+                    },
                     onDismiss = { finish() }
                 )
             }
@@ -332,6 +376,10 @@ class VoiceOverlayActivity : ComponentActivity() {
         setIntent(intent)
         preferGoogleOfflineStt = intent.getBooleanExtra(EXTRA_USE_GOOGLE_OFFLINE_STT, true)
         launchedFromWakeWord = intent.getBooleanExtra(EXTRA_FROM_WAKE_WORD, false)
+        if (launchedFromWakeWord) {
+            configureLockScreenWakeAndDismiss()
+            acquireBriefWakeLock()
+        }
         val resumeGate = intent.getBooleanExtra(EXTRA_RESUME_SAFETY_GATE, false)
         val prompt = intent.getStringExtra(EXTRA_SAFETY_PROMPT).orEmpty()
         val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
@@ -359,11 +407,65 @@ class VoiceOverlayActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        releaseWakeLockSafely()
         // Automatically resume Stage 1 always-on "OK" WakeWordService once Stage 2 overlay closes
         if (!TaskQueueRunner.queueState.value.isRunning && TaskQueueRunner.queueState.value.pendingGate == null) {
             WakeWordService.resumeAfterCommand(applicationContext, delayMs = 450L)
         }
         super.onDestroy()
+    }
+
+    /**
+     * Enables wake-and-overlay over the lock screen when triggered by hands-free "OK" wake-word.
+     * Dismisses swipe-only lockscreens cleanly via KeyguardManager.requestDismissKeyguard(),
+     * while respecting PIN/biometric OS security (guiding users to Android Extend Unlock / Smart Lock).
+     */
+    private fun configureLockScreenWakeAndDismiss() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        } else {
+            @Suppress("DEPRECATION")
+            window.addFlags(
+                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+            )
+        }
+
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager ?: return
+        if (km.isKeyguardLocked) {
+            if (!km.isKeyguardSecure) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    runCatching { km.requestDismissKeyguard(this, null) }
+                }
+            } else {
+                lockScreenGuidanceText = "Lockscreen active · For hands-free unlock, enable Android Extend Unlock / Smart Lock in Settings."
+            }
+        }
+    }
+
+    private fun acquireBriefWakeLock() {
+        runCatching {
+            releaseWakeLockSafely()
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            @Suppress("DEPRECATION")
+            val wl = pm.newWakeLock(
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                "OmniVoice:WakeOverlayLock"
+            )
+            wl.setReferenceCounted(false)
+            wl.acquire(5_000L)
+            wakeLock = wl
+        }
+    }
+
+    private fun releaseWakeLockSafely() {
+        runCatching {
+            if (wakeLock?.isHeld == true) {
+                wakeLock?.release()
+            }
+        }
+        wakeLock = null
     }
 
     private fun applyGlassBackdropBlurIfSupported() {
@@ -382,22 +484,28 @@ class VoiceOverlayActivity : ComponentActivity() {
 private fun GlassmorphicVoiceOverlay(
     state: VoiceSessionUiState,
     themeMode: AppThemeMode,
+    lockScreenNote: String,
     onCycleTheme: () -> Unit,
     onToggleLanguage: () -> Unit,
     onMicClick: () -> Unit,
     onQuickCommand: (String) -> Unit,
     onConfirmSafety: () -> Unit,
     onCancelSafety: () -> Unit,
+    onOkCapsuleAction: () -> Unit,
+    onRegenerateAction: () -> Unit,
+    onStopCapsuleAction: () -> Unit,
+    onResetContext: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val omniColors = LocalOmniColors.current
     val quickSamples = remember {
         listOf(
-            "Torch off karo, 6 baje alarm lagao aur song play karo",
+            "Open YouTube",
+            "Play 1st video",
             "My files se pehla song play karo",
             "PDF padh kar sunao",
-            "Battery kitni hai",
-            "Screen padho"
+            "Phone lock karo",
+            "New task"
         )
     }
 
@@ -526,7 +634,93 @@ private fun GlassmorphicVoiceOverlay(
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(14.dp))
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    // Active App Context Badge (SessionMemory) + 1-tap New Task Reset
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = omniColors.glassInnerCard,
+                            border = BorderStroke(1.dp, omniColors.glassBorderEdge),
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .testTag("overlay_active_context_badge")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Memory,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = state.activeContextLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+
+                        if (state.canRegenerate) {
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Surface(
+                                onClick = onResetContext,
+                                shape = RoundedCornerShape(50),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                                modifier = Modifier.testTag("overlay_new_task_chip")
+                            ) {
+                                Text(
+                                    text = "New Task",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    // Command Check Banner (transparent understood intent)
+                    if (state.commandCheckSummary.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("overlay_command_check_banner")
+                        ) {
+                            Text(
+                                text = state.commandCheckSummary,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+
+                    if (lockScreenNote.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = lockScreenNote,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
 
                     // Live Transcript
                     Text(
@@ -710,7 +904,70 @@ private fun GlassmorphicVoiceOverlay(
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(14.dp))
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    // 1-Tap Tactile Control Pills: [OK] [Regenerate] [Stop] (>=48dp touch targets)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = onOkCapsuleAction,
+                            shape = RoundedCornerShape(16.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("capsule_ok_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Check,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("OK", style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                        }
+
+                        FilledTonalButton(
+                            onClick = onRegenerateAction,
+                            enabled = state.canRegenerate,
+                            shape = RoundedCornerShape(16.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                            modifier = Modifier
+                                .weight(1.25f)
+                                .heightIn(min = 48.dp)
+                                .testTag("capsule_regenerate_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Refresh,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Regenerate", style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                        }
+
+                        OutlinedButton(
+                            onClick = onStopCapsuleAction,
+                            shape = RoundedCornerShape(16.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("capsule_stop_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Stop,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Stop", style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
 
                     // Audio-reactive Glassmorphic Mic Orb
                     GlassmorphicMicOrb(

@@ -89,6 +89,28 @@ object PermissionHealth {
         return currentAssistant.contains(ctx.packageName) || voiceInteraction.contains(ctx.packageName)
     }
 
+    fun isDefaultLauncher(ctx: Context): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val rm = ctx.getSystemService(RoleManager::class.java)
+            if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_HOME) && rm.isRoleHeld(RoleManager.ROLE_HOME)) {
+                return true
+            }
+        }
+        val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        val resolved = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                ctx.packageManager.resolveActivity(
+                    homeIntent,
+                    PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong())
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                ctx.packageManager.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+            }
+        }.getOrNull()
+        return resolved?.activityInfo?.packageName == ctx.packageName
+    }
+
     fun hasAccessibility(): Boolean = OmniAccessibilityService.isEnabled()
 
     fun hasNotificationAccess(ctx: Context): Boolean {
@@ -128,6 +150,10 @@ object PermissionHealth {
 
     fun openVoiceAssistantSettings(ctx: Context) {
         safeStartSettings(ctx, Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
+    }
+
+    fun openHomeLauncherSettings(ctx: Context) {
+        safeStartSettings(ctx, Intent(Settings.ACTION_HOME_SETTINGS))
     }
 
     /**

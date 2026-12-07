@@ -163,7 +163,7 @@ object DownloadCenter {
 
             current.copy(
                 hardwareProfile = profile,
-                selectedTier = profile.recommendedTier,
+                selectedTier = HardwareProfiler.enforceAllowedTier(profile.recommendedTier),
                 speechPack = updatedSpeech,
                 localLlm = updatedLlm
             )
@@ -328,7 +328,7 @@ object DownloadCenter {
         registerCompletionReceiver(appCtx)
 
         val profile = HardwareProfiler.inspect(appCtx)
-        val chosenTier = tier ?: profile.recommendedTier
+        val chosenTier = HardwareProfiler.enforceAllowedTier(tier ?: profile.recommendedTier)
 
         if (profile.freeStorageMb < chosenTier.estimatedSizeMb + 150L) {
             val msg = "Storage kam hai. ${chosenTier.displayName} ke liye kam se kam ${chosenTier.estimatedSizeMb} MB free space chahiye."
@@ -553,8 +553,10 @@ object DownloadCenter {
         val llmId = prefs.getLong(KEY_LLM_DOWNLOAD_ID, -1L)
         if (llmId > 0L && (llmPollJob == null || llmPollJob?.isActive != true)) {
             val tierId = prefs.getString(KEY_LLM_TIER_ID, null)
-            val tier = LocalModelTier.entries.firstOrNull { it.id == tierId }
-                ?: HardwareProfiler.inspect(appCtx).recommendedTier
+            val tier = HardwareProfiler.enforceAllowedTier(
+                LocalModelTier.entries.firstOrNull { it.id == tierId }
+                    ?: HardwareProfiler.inspect(appCtx).recommendedTier
+            )
             val destPath = prefs.getString(KEY_LLM_DEST_FILE, null)
             val destFile = if (!destPath.isNullOrBlank()) File(destPath) else File(getModelsDir(appCtx), tier.fileName)
             llmPollJob = scope.launch {

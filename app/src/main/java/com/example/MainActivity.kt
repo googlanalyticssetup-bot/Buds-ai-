@@ -20,9 +20,11 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoFixHigh
+import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.outlined.AutoFixHigh
+import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.Dashboard
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material3.Icon
@@ -35,7 +37,11 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -48,6 +54,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ui.ActivityLogTab
 import com.example.ui.ControlCenterTab
+import com.example.ui.DownloadCenterScreen
 import com.example.ui.GlassmorphicFloatingOrb
 import com.example.ui.OmniMainViewModel
 import com.example.ui.OmniTab
@@ -57,6 +64,7 @@ import com.example.ui.theme.AppThemeMode
 import com.example.ui.theme.OmniVoiceTheme
 import com.example.setup.HardwareProfiler
 import com.example.util.PermissionHealth
+import com.omnivoice.agent.service.DefaultAssistantEnforcer
 import com.omnivoice.agent.service.WakeWordService
 
 class MainActivity : ComponentActivity() {
@@ -76,14 +84,21 @@ class MainActivity : ComponentActivity() {
 
         enableEdgeToEdge()
 
+        val forceAssistantPromptFromBoot = intent?.getBooleanExtra(
+            DefaultAssistantEnforcer.EXTRA_FORCE_ASSISTANT_PROMPT,
+            false
+        ) ?: false
+
         setContent {
             val viewModel: OmniMainViewModel = viewModel()
             val prefs by viewModel.userPrefs.collectAsStateWithLifecycle()
             OmniVoiceTheme(themeMode = AppThemeMode.fromKey(prefs.themeMode)) {
                 OmniVoiceAppShell(
                     viewModel = viewModel,
+                    forceAssistantPromptOnStart = forceAssistantPromptFromBoot,
                     onLaunchVoiceOverlay = { launchVoiceOverlay(autoListen = true, preferGoogleOfflineStt = true) },
-                    onRequestDefaultAssistant = { launchDefaultAssistantSetup() }
+                    onRequestDefaultAssistant = { launchDefaultAssistantSetup() },
+                    onRequestDefaultLauncher = { launchDefaultLauncherSetup() }
                 )
             }
         }
@@ -94,6 +109,8 @@ class MainActivity : ComponentActivity() {
         setIntent(intent)
         if (isVoiceAssistLaunchIntent(intent)) {
             launchVoiceOverlay(autoListen = true, preferGoogleOfflineStt = true)
+        } else if (intent.getBooleanExtra(DefaultAssistantEnforcer.EXTRA_FORCE_ASSISTANT_PROMPT, false)) {
+            launchDefaultAssistantSetup()
         }
     }
 
@@ -112,26 +129,31 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun launchDefaultAssistantSetup() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val rm = getSystemService(RoleManager::class.java)
-            if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_ASSISTANT) && !rm.isRoleHeld(RoleManager.ROLE_ASSISTANT)) {
-                try {
-                    startActivity(rm.createRequestRoleIntent(RoleManager.ROLE_ASSISTANT))
-                    return
-                } catch (_: Exception) {
-                    // Fall through to voice input settings
-                }
-            }
+        val intent = DefaultAssistantEnforcer.createRequestDefaultAssistantIntent(this)
+        try {
+            startActivity(intent)
+        } catch (_: Exception) {
+            PermissionHealth.openVoiceAssistantSettings(this)
         }
-        PermissionHealth.openVoiceAssistantSettings(this)
+    }
+
+    private fun launchDefaultLauncherSetup() {
+        val intent = DefaultAssistantEnforcer.createRequestDefaultLauncherIntent(this)
+        try {
+            startActivity(intent)
+        } catch (_: Exception) {
+            PermissionHealth.openHomeLauncherSettings(this)
+        }
     }
 }
 
 @Composable
 private fun OmniVoiceAppShell(
     viewModel: OmniMainViewModel,
+    forceAssistantPromptOnStart: Boolean,
     onLaunchVoiceOverlay: () -> Unit,
-    onRequestDefaultAssistant: () -> Unit
+    onRequestDefaultAssistant: () -> Unit,
+    onRequestDefaultLauncher: () -> Unit
 ) {
     val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
     val health by viewModel.permissionHealth.collectAsStateWithLifecycle()
@@ -144,11 +166,60 @@ private fun OmniVoiceAppShell(
     val downloadState by viewModel.downloadState.collectAsStateWithLifecycle()
     val localModelState by viewModel.localModelState.collectAsStateWithLifecycle()
     val memoryState by viewModel.memoryState.collectAsStateWithLifecycle()
+    val persistenceState by viewModel.persistenceState.collectAsStateWithLifecycle()
+    val habitProfile by viewModel.habitProfile.collectAsStateWithLifecycle()
+    val sessionMemoryState by viewModel.sessionMemoryState.collectAsStateWithLifecycle()
     val pdfReadingState by viewModel.pdfReadingState.collectAsStateWithLifecycle()
     val isFloatingOrbActive by viewModel.isFloatingOrbActive.collectAsStateWithLifecycle()
     val wakeWordState by viewModel.wakeWordState.collectAsStateWithLifecycle()
     val themeMode = AppThemeMode.fromKey(prefs.themeMode)
     val context = androidx.compose.ui.platform.LocalContext.current
+
+    val roleRequestLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        viewModel.refreshPermissions()
+    }
+
+    val requestAssistantRole: () -> Unit = {
+        val roleIntent = DefaultAssistantEnforcer.createRequestDefaultAssistantIntent(context)
+        try {
+            roleRequestLauncher.launch(roleIntent)
+        } catch (_: Exception) {
+            onRequestDefaultAssistant()
+        }
+    }
+
+    val requestLauncherRole: () -> Unit = {
+        val roleIntent = DefaultAssistantEnforcer.createRequestDefaultLauncherIntent(context)
+        try {
+            roleRequestLauncher.launch(roleIntent)
+        } catch (_: Exception) {
+            onRequestDefaultLauncher()
+        }
+    }
+
+    // Auto-enforce Default Assistant prompt once on startup when persistence lock is enabled
+    // and Android does not currently hold OmniVoice as ROLE_ASSISTANT.
+    var promptedAssistantOnce by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(forceAssistantPromptOnStart, persistenceState.keepDefaultAssistantLocked, persistenceState.isDefaultAssistant) {
+        if (!persistenceState.isDefaultAssistant &&
+            (forceAssistantPromptOnStart || (persistenceState.keepDefaultAssistantLocked && !promptedAssistantOnce))
+        ) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val rm = context.getSystemService(RoleManager::class.java)
+                if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_ASSISTANT) && !rm.isRoleHeld(RoleManager.ROLE_ASSISTANT)) {
+                    promptedAssistantOnce = true
+                    runCatching {
+                        roleRequestLauncher.launch(rm.createRequestRoleIntent(RoleManager.ROLE_ASSISTANT))
+                    }
+                }
+            } else if (forceAssistantPromptOnStart && !promptedAssistantOnce) {
+                promptedAssistantOnce = true
+                onRequestDefaultAssistant()
+            }
+        }
+    }
 
     // Auto-refresh Permission Health & Local Model status every time the user returns from Android Settings
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -193,6 +264,7 @@ private fun OmniVoiceAppShell(
 
     val navItems = listOf(
         Triple(OmniTab.CONTROL, stringResource(R.string.tab_control_center), Icons.Filled.Dashboard to Icons.Outlined.Dashboard),
+        Triple(OmniTab.DOWNLOADS, stringResource(R.string.tab_downloads), Icons.Filled.CloudDownload to Icons.Outlined.CloudDownload),
         Triple(OmniTab.ROUTINES, stringResource(R.string.tab_routines), Icons.Filled.AutoFixHigh to Icons.Outlined.AutoFixHigh),
         Triple(OmniTab.ACTIVITY, stringResource(R.string.tab_activity), Icons.Filled.History to Icons.Outlined.History)
     )
@@ -275,6 +347,9 @@ private fun OmniVoiceAppShell(
                             downloadState = downloadState,
                             localModelState = localModelState,
                             memoryState = memoryState,
+                            persistenceState = persistenceState,
+                            habitProfile = habitProfile,
+                            activeContextLabel = sessionMemoryState.activeContextLabel,
                             pdfReadingState = pdfReadingState,
                             isFloatingOrbActive = isFloatingOrbActive,
                             wakeWordState = wakeWordState,
@@ -301,6 +376,13 @@ private fun OmniVoiceAppShell(
                                     PermissionHealth.openOverlaySettings(context)
                                 }
                             },
+                            onToggleDefaultAssistantLock = { viewModel.setDefaultAssistantLock(it) },
+                            onSetDefaultLauncher = requestLauncherRole,
+                            onCopyShizukuCommands = { includeLauncher -> viewModel.copyShizukuLockCommands(includeLauncher) },
+                            onOpenShizuku = { viewModel.openShizukuApp() },
+                            onResetHabits = { viewModel.resetHabitProfile() },
+                            onResetSession = { viewModel.resetSessionContext() },
+                            onRegenerateCommand = { viewModel.regenerateLastCommand() },
                             onStopAutonomousTask = { viewModel.stopAutonomousTask() },
                             onMusicControl = { viewModel.sendMusicControl(it) },
                             onDownloadSpeechPack = { viewModel.startSpeechPackDownload() },
@@ -339,11 +421,25 @@ private fun OmniVoiceAppShell(
                             onGrantAudioMedia = {
                                 audioMediaLauncher.launch(PermissionHealth.requiredAudioPermission())
                             },
-                            onSetDefaultAssistant = onRequestDefaultAssistant,
+                            onSetDefaultAssistant = requestAssistantRole,
                             onOpenAccessibility = { PermissionHealth.openAccessibilitySettings(context) },
                             onOpenNotificationAccess = { PermissionHealth.openNotificationAccess(context) },
                             onOpenOverlaySettings = { PermissionHealth.openOverlaySettings(context) },
                             onOpenBatteryOptimization = { PermissionHealth.openBatteryOptimizationSettings(context) },
+                            modifier = contentModifier
+                        )
+
+                        OmniTab.DOWNLOADS -> DownloadCenterScreen(
+                            downloadState = downloadState,
+                            localModelState = localModelState,
+                            onRefresh = { viewModel.refreshSystemSetup() },
+                            onDownloadSpeechPack = { viewModel.startSpeechPackDownload() },
+                            onCancelSpeechDownload = { viewModel.cancelSpeechPackDownload() },
+                            onOpenGoogleOfflineSpeechPack = { PermissionHealth.openGoogleOfflineSpeechSettings(context) },
+                            onDownloadLocalModel = { tier -> viewModel.startLocalModelDownload(tier) },
+                            onCancelLocalModelDownload = { viewModel.cancelLocalModelDownload() },
+                            onImportLocalModel = { modelImportLauncher.launch(arrayOf("*/*")) },
+                            onUnloadLocalModel = { viewModel.unloadLocalModel() },
                             modifier = contentModifier
                         )
 

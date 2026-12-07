@@ -14,11 +14,15 @@ import com.example.brain.MemoryManager
 import com.example.brain.MemoryManagerState
 import com.example.brain.OmniCommandCoordinator
 import com.example.brain.QueueExecutionState
+import com.example.brain.SessionMemory
+import com.example.brain.SessionMemorySnapshot
 import com.example.brain.TaskQueueRunner
 import com.example.brain.VoiceSessionUiState
 import com.example.music.MediaControlAction
 import com.example.music.MusicPlaybackState
 import com.example.music.OmniMusicPlaybackService
+import com.example.routines.HabitAssessmentEngine
+import com.example.routines.HabitProfileSnapshot
 import com.example.routines.Routine
 import com.example.routines.RoutineRunner
 import com.example.routines.UserPreferencesRepository
@@ -30,6 +34,8 @@ import com.example.speech.SpeechManager
 import com.example.ui.theme.AppThemeMode
 import com.example.util.PermissionHealth
 import com.example.util.PermissionHealthSnapshot
+import com.omnivoice.agent.service.DefaultAssistantEnforcer
+import com.omnivoice.agent.service.DefaultPersistenceState
 import com.omnivoice.agent.service.WakeWordService
 import com.omnivoice.agent.service.WakeWordUiState
 import com.omnivoice.agent.setup.DownloadCenter
@@ -43,6 +49,7 @@ import kotlinx.coroutines.launch
 
 enum class OmniTab {
     CONTROL,
+    DOWNLOADS,
     ROUTINES,
     ACTIVITY
 }
@@ -71,10 +78,14 @@ class OmniMainViewModel(application: Application) : AndroidViewModel(application
     val queueState: StateFlow<QueueExecutionState> = TaskQueueRunner.queueState
     val musicPlaybackState: StateFlow<MusicPlaybackState> = OmniMusicPlaybackService.playbackState
     private val memoryManager = MemoryManager.getInstance(appContext)
+    private val habitEngine = HabitAssessmentEngine.getInstance(appContext)
     val downloadState: StateFlow<DownloadCenterState> = DownloadCenter.state
     val localModelState: StateFlow<LocalModelState> = LocalBrainEngine.modelState
     val pdfReadingState: StateFlow<PdfReadingState> = BlindFileAssistant.readingState
     val memoryState: StateFlow<MemoryManagerState> = memoryManager.state
+    val persistenceState: StateFlow<DefaultPersistenceState> = DefaultAssistantEnforcer.state
+    val habitProfile: StateFlow<HabitProfileSnapshot> = habitEngine.profile
+    val sessionMemoryState: StateFlow<SessionMemorySnapshot> = SessionMemory.shared.state
 
     private var speechManager: SpeechManager? = null
 
@@ -120,10 +131,35 @@ class OmniMainViewModel(application: Application) : AndroidViewModel(application
 
     fun refreshPermissions() {
         _permissionHealth.value = PermissionHealth.snapshot(appContext)
+        DefaultAssistantEnforcer.refreshState(appContext)
         refreshSystemSetup()
     }
 
+    fun setDefaultAssistantLock(enabled: Boolean) {
+        DefaultAssistantEnforcer.setDefaultAssistantLockEnabled(appContext, enabled)
+        speakOutput(
+            if (enabled) {
+                "Default Assistant lock on kar diya. Phone restart ke baad bhi OmniVoice active rahega."
+            } else {
+                "Default Assistant lock band kar diya."
+            }
+        )
+    }
+
+    fun copyShizukuLockCommands(includeLauncher: Boolean) {
+        DefaultAssistantEnforcer.copyShizukuCommandsToClipboard(appContext, includeLauncher)
+        speakOutput("Shizuku lock commands copy kar diye.")
+    }
+
+    fun openShizukuApp() {
+        val opened = DefaultAssistantEnforcer.openShizukuApp(appContext)
+        if (!opened) {
+            speakOutput("Shizuku app installed nahi hai.")
+        }
+    }
+
     fun refreshSystemSetup() {
+        DefaultAssistantEnforcer.refreshState(appContext)
         DownloadCenter.registerCompletionReceiver(appContext)
         DownloadCenter.refresh(appContext) { spokenMilestone ->
             LocalBrainEngine.refreshModelAvailability(appContext)
@@ -144,8 +180,8 @@ class OmniMainViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun startLocalModelDownload() {
-        DownloadCenter.startLocalModelDownload(appContext) { spokenMilestone ->
+    fun startLocalModelDownload(tier: LocalModelTier? = null) {
+        DownloadCenter.startLocalModelDownload(appContext, tier = tier) { spokenMilestone ->
             LocalBrainEngine.refreshModelAvailability(appContext)
             speakOutput(spokenMilestone)
         }
@@ -227,6 +263,17 @@ class OmniMainViewModel(application: Application) : AndroidViewModel(application
     fun confirmPendingAction() = coordinator.confirmPendingSafetyAction()
     fun cancelPendingAction() = coordinator.cancelPendingSafetyAction()
     fun cancelActiveTask() = coordinator.cancelActiveTask()
+    fun regenerateLastCommand() = coordinator.regenerateLastCommand(autoDismissOnUiAutomation = false)
+
+    fun resetSessionContext() {
+        coordinator.resetSessionContext()
+        speakOutput("Naya task session shuru kar diya.")
+    }
+
+    fun resetHabitProfile() {
+        habitEngine.resetHabits()
+        speakOutput("Habit profile reset kar diya.")
+    }
 
     fun stopAutonomousTask() {
         OmniAccessibilityService.instance?.stopAutonomousTask(announce = true)
@@ -319,20 +366,27 @@ class OmniMainViewModel(application: Application) : AndroidViewModel(application
     fun toggleFloatingOrb(): Boolean {
         return if (FloatingAssistantOverlayService.isRunning.value) {
             FloatingAssistantOverlayService.stop(appContext)
+            DefaultAssistantEnforcer.setFloatingOrbAutoStart(appContext, false)
             true
         } else {
-            FloatingAssistantOverlayService.start(appContext)
+            val started = FloatingAssistantOverlayService.start(appContext)
+            if (started) {
+                DefaultAssistantEnforcer.setFloatingOrbAutoStart(appContext, true)
+            }
+            started
         }
     }
 
     fun toggleWakeWordService(): Boolean {
         return if (WakeWordService.state.value.isRunning) {
             WakeWordService.stop(appContext)
+            DefaultAssistantEnforcer.setWakeWordAutoStart(appContext, false)
             speakOutput("Always-on OK wake-word band kar diya.")
             true
         } else {
             val started = WakeWordService.start(appContext)
             if (started) {
+                DefaultAssistantEnforcer.setWakeWordAutoStart(appContext, true)
                 speakOutput("OK wake-word chalu ho gaya. Kabhi bhi OK boliye.")
             } else {
                 speakOutput(WakeWordService.state.value.statusText)

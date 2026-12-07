@@ -4,6 +4,7 @@
     <string name="accessibility_service_desc">Enables OmniVoice Agent to read visible buttons on screen and perform hands-free taps, typing, scrolling, and navigation by voice.</string>
     <string name="notification_service_label">OmniVoice Notification Reader</string>
     <string name="tab_control_center">Control</string>
+    <string name="tab_downloads">Downloads</string>
     <string name="tab_routines">Routines</string>
     <string name="tab_activity">Activity</string>
     <string name="launch_voice_overlay">Launch Voice Overlay</string>
@@ -30,4 +31,6 @@
     <string name="wake_word_start">Enable Always-On \"OK\" Wake-Word</string>
     <string name="wake_word_stop">Stop \"OK\" Wake-Word Listener</string>
     <string name="google_offline_speech_pack">Download Google Offline Speech Pack (Hindi + en-IN)</string>
+    <string name="download_center_title">Download Center</string>
+    <string name="cd_refresh_downloads">Refresh download status and storage</string>
 </resources>

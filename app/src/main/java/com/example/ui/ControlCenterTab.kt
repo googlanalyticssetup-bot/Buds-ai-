@@ -88,10 +88,12 @@ import com.example.brain.QueueExecutionState
 import com.example.brain.VoiceSessionUiState
 import com.example.music.MediaControlAction
 import com.example.music.MusicPlaybackState
+import com.example.routines.HabitProfileSnapshot
 import com.example.setup.LocalModelTier
 import com.example.ui.theme.AppThemeMode
 import com.example.ui.theme.LocalOmniColors
 import com.example.util.PermissionHealthSnapshot
+import com.omnivoice.agent.service.DefaultPersistenceState
 import com.omnivoice.agent.service.WakeWordUiState
 import com.omnivoice.agent.setup.DownloadCenterState
 
@@ -104,6 +106,9 @@ fun ControlCenterTab(
     downloadState: DownloadCenterState,
     localModelState: LocalModelState,
     memoryState: MemoryManagerState,
+    persistenceState: DefaultPersistenceState,
+    habitProfile: HabitProfileSnapshot,
+    activeContextLabel: String,
     pdfReadingState: PdfReadingState,
     isFloatingOrbActive: Boolean,
     wakeWordState: WakeWordUiState,
@@ -112,6 +117,13 @@ fun ControlCenterTab(
     onLaunchVoiceOverlay: () -> Unit,
     onToggleWakeWord: () -> Unit,
     onToggleFloatingOrb: () -> Unit,
+    onToggleDefaultAssistantLock: (Boolean) -> Unit,
+    onSetDefaultLauncher: () -> Unit,
+    onCopyShizukuCommands: (Boolean) -> Unit,
+    onOpenShizuku: () -> Unit,
+    onResetHabits: () -> Unit,
+    onResetSession: () -> Unit,
+    onRegenerateCommand: () -> Unit,
     onStopAutonomousTask: () -> Unit,
     onMusicControl: (MediaControlAction) -> Unit,
     onDownloadSpeechPack: () -> Unit,
@@ -220,6 +232,28 @@ fun ControlCenterTab(
             )
         }
 
+        // 2b. Default Assistant & Optional Default Launcher Reboot Persistence Lock
+        item {
+            DefaultPersistenceCard(
+                state = persistenceState,
+                onTogglePersistenceLock = onToggleDefaultAssistantLock,
+                onSetDefaultAssistant = onSetDefaultAssistant,
+                onSetDefaultLauncher = onSetDefaultLauncher,
+                onCopyShizukuCommands = onCopyShizukuCommands,
+                onOpenShizuku = onOpenShizuku
+            )
+        }
+
+        // 2c. Personal Routine & Habit Assessment Bento Card (100% Local JSON)
+        item {
+            HabitAssessmentCard(
+                profile = habitProfile,
+                activeContextLabel = activeContextLabel,
+                onResetHabits = onResetHabits,
+                onResetSession = onResetSession
+            )
+        }
+
         // 3. First-Launch Hardware Profiler & Offline AI / Speech Download Center
         item {
             OfflineSetupCard(
@@ -252,7 +286,8 @@ fun ControlCenterTab(
                 onChipClick = onRunCommand,
                 onToggleMic = onToggleInlineMic,
                 onConfirmSafety = onConfirmSafety,
-                onCancelSafety = onCancelSafety
+                onCancelSafety = onCancelSafety,
+                onRegenerateCommand = onRegenerateCommand
             )
         }
 
@@ -895,7 +930,8 @@ private fun CommandTesterCard(
     onChipClick: (String) -> Unit,
     onToggleMic: () -> Unit,
     onConfirmSafety: () -> Unit,
-    onCancelSafety: () -> Unit
+    onCancelSafety: () -> Unit,
+    onRegenerateCommand: () -> Unit
 ) {
     val omniColors = LocalOmniColors.current
 
@@ -991,27 +1027,50 @@ private fun CommandTesterCard(
 
             AnimatedVisibility(visible = sessionState.statusResponse.isNotBlank()) {
                 val isErr = sessionState.errorMessage != null
-                Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = if (isErr) {
-                        MaterialTheme.colorScheme.errorContainer
-                    } else {
-                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 10.dp)
-                ) {
-                    Text(
-                        text = sessionState.statusResponse,
-                        style = MaterialTheme.typography.bodyMedium,
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    if (sessionState.commandCheckSummary.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = sessionState.commandCheckSummary,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
                         color = if (isErr) {
-                            MaterialTheme.colorScheme.onErrorContainer
+                            MaterialTheme.colorScheme.errorContainer
                         } else {
-                            MaterialTheme.colorScheme.onSurface
+                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
                         },
-                        modifier = Modifier.padding(12.dp)
-                    )
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 6.dp)
+                    ) {
+                        Text(
+                            text = sessionState.statusResponse,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (isErr) {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
+                    if (sessionState.canRegenerate) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        OutlinedButton(
+                            onClick = onRegenerateCommand,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("console_regenerate_button")
+                        ) {
+                            Text("Regenerate Alternative Plan")
+                        }
+                    }
                 }
             }
 

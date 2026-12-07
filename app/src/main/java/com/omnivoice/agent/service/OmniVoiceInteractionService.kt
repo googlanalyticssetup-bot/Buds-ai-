@@ -14,7 +14,12 @@ import com.example.ui.VoiceOverlayActivity
  * - android:recognitionService="com.omnivoice.agent.service.OmniRecognitionService"
  * - android:sessionService="com.omnivoice.agent.service.OmniVoiceSessionService"
  */
-class OmniVoiceInteractionService : VoiceInteractionService()
+class OmniVoiceInteractionService : VoiceInteractionService() {
+    override fun onReady() {
+        super.onReady()
+        DefaultAssistantEnforcer.onVoiceInteractionServiceReady(applicationContext)
+    }
+}
 
 class OmniVoiceSessionService : VoiceInteractionSessionService() {
     override fun onNewSession(args: Bundle?): VoiceInteractionSession {

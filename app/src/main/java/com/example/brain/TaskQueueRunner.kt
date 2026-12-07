@@ -9,6 +9,7 @@ import com.example.actions.BlindFileAssistant
 import com.example.actions.ExecutionTier
 import com.example.actions.LocalActionRouter
 import com.example.actions.SafeCaller
+import com.example.routines.HabitAssessmentEngine
 import com.example.routines.UserPrefsState
 import com.example.service.OmniAccessibilityService
 import com.example.speech.HapticFeedback
@@ -82,11 +83,16 @@ class TaskQueueRunner(
     private val localRouter = LocalActionRouter(appContext)
     private val safeCaller = SafeCaller(appContext)
     private val stepExecutor = StepExecutor(appContext)
+    private val sessionMemory = SessionMemory.shared
+    private val habitEngine = HabitAssessmentEngine.getInstance(appContext)
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var activeJob: Job? = null
     private var activePrefs: UserPrefsState = UserPrefsState()
     private var sessionStartMs: Long = 0L
+    private var lastExternalGoal: String = ""
+    private val lastFailedNodeIds = linkedSetOf<Int>()
+    private var lastFailureReason: String = ""
 
     private var tts: TextToSpeech? = null
     private var isTtsReady = false
@@ -123,7 +129,13 @@ class TaskQueueRunner(
             )
             AutonomousNotificationHelper.showProgress(appContext, 0, 1, "Splitting tasks offline…")
 
-            val queue = LocalBrainEngine.decomposeCommand(appContext, userCommand, prefs)
+            val queue = LocalBrainEngine.decomposeCommand(
+                context = appContext,
+                userCommand = userCommand,
+                prefs = prefs,
+                sessionContext = sessionMemory.asPromptContext(),
+                habitContext = habitEngine.asPromptContext()
+            )
             if (queue.tasks.isEmpty()) {
                 finishWithSpeech("Command samajh nahi aaya, dubara boliye.", suppressAudio = false)
                 return@launch
@@ -141,6 +153,46 @@ class TaskQueueRunner(
             // Brief initial focus settle if VoiceOverlayActivity just dismissed
             delay(450L)
             runFromTaskIndex(startIndex = 0, skipSafetyGateForStartIndex = false)
+        }
+    }
+
+    /**
+     * Command Regenerate Loop: captures a fresh numbered UI map + previous failure reason +
+     * excluded failed node IDs and asks LocalBrainEngine for an alternative plan without
+     * repeating the failed element ID.
+     */
+    fun regenerateCurrentGoal(onCloseOverlay: () -> Unit = {}) {
+        val goal = lastExternalGoal.ifBlank { _queueState.value.originalCommand }
+        if (goal.isBlank()) return
+        activeJob?.cancel()
+        sessionStartMs = System.currentTimeMillis()
+        mainHandler.post { onCloseOverlay() }
+
+        activeJob = serviceScope.launch {
+            val failedSnapshot = (lastFailedNodeIds + sessionMemory.state.value.lastFailedNodeIds).toMutableSet()
+            val reason = lastFailureReason.ifBlank { "User requested Regenerate for an alternative UI action" }
+            _queueState.update {
+                it.copy(
+                    isRunning = true,
+                    pendingGate = null,
+                    statusMessage = "Regenerate: Fresh screen map se alternative step try kar raha hu…"
+                )
+            }
+            delay(450L)
+            val outcome = runExternalReActTask(
+                taskIndex = _queueState.value.currentTaskIndex.coerceAtLeast(0),
+                taskGoal = goal,
+                initialHistory = listOf("REGENERATE requested ($reason). Excluded node IDs: ${failedSnapshot.joinToString(",")}"),
+                startTurn = 1,
+                initialFailedNodeIds = failedSnapshot,
+                initialFailureReason = reason
+            )
+            when (outcome) {
+                ReactTaskOutcome.COMPLETED_SILENT -> finishQueueSilently("Playback started with no-break rule")
+                ReactTaskOutcome.COMPLETED -> finishWithSpeech("Alternative plan complete ho gaya.", suppressAudio = false)
+                ReactTaskOutcome.PAUSED_FOR_GATE -> Unit
+                ReactTaskOutcome.FAILED -> finishWithSpeech("Alternative plan me matching element nahi mila.", suppressAudio = false, isError = true)
+            }
         }
     }
 
@@ -412,6 +464,16 @@ class TaskQueueRunner(
                 InternalTaskOutcome(true, msg)
             }
 
+            "LOCK_SCREEN" -> {
+                val locked = withContext(Dispatchers.Main) { service.lockScreen() }
+                InternalTaskOutcome(locked, if (locked) "Screen lock kar di." else "Screen lock failed.")
+            }
+
+            "POWER_MENU" -> {
+                val ok = withContext(Dispatchers.Main) { service.openPowerMenu() }
+                InternalTaskOutcome(ok, if (ok) "Power menu khol diya." else "Power menu nahi khul paya.")
+            }
+
             else -> {
                 val cmd = task.toExecutableCommand()
                 val res = withContext(Dispatchers.Main) { localRouter.route(cmd, allowCompoundBypass = false) }
@@ -439,9 +501,14 @@ class TaskQueueRunner(
         taskIndex: Int,
         taskGoal: String,
         initialHistory: List<String>,
-        startTurn: Int
+        startTurn: Int,
+        initialFailedNodeIds: Set<Int> = emptySet(),
+        initialFailureReason: String = ""
     ): ReactTaskOutcome {
+        lastExternalGoal = taskGoal
         val history = initialHistory.toMutableList()
+        val failedNodeIds = initialFailedNodeIds.toMutableSet()
+        var currentFailureReason = initialFailureReason
         var previousFingerprint = ""
         var stuckCount = 0
 
@@ -449,6 +516,9 @@ class TaskQueueRunner(
             currentCoroutineContext().ensureActive()
             try {
                 val preSnapshot = service.captureNumberedScreenSnapshot()
+                if (preSnapshot.packageName != "unknown") {
+                    sessionMemory.updateForegroundPackage(preSnapshot.packageName)
+                }
                 if (preSnapshot.fingerprint == previousFingerprint && previousFingerprint.isNotEmpty()) {
                     stuckCount++
                 } else {
@@ -457,7 +527,7 @@ class TaskQueueRunner(
                 previousFingerprint = preSnapshot.fingerprint
 
                 val screenElementsForBrain = if (stuckCount >= 2) {
-                    "${preSnapshot.formattedElements}\n[HINT: Screen unchanged after last action. Try a different button, SCROLL_DOWN, or BACK.]"
+                    "${preSnapshot.formattedElements}\n[HINT: Screen unchanged after last action. Try a different button, CLICK_NTH_ITEM, SCROLL_DOWN, or BACK.]"
                 } else {
                     preSnapshot.formattedElements
                 }
@@ -482,7 +552,11 @@ class TaskQueueRunner(
                     stepHistory = history,
                     currentApp = preSnapshot.packageName,
                     screenElements = screenElementsForBrain,
-                    prefs = activePrefs
+                    prefs = activePrefs,
+                    failedNodeIds = failedNodeIds.toSet(),
+                    previousFailureReason = currentFailureReason,
+                    sessionContext = sessionMemory.asPromptContext(),
+                    habitContext = habitEngine.asPromptContext()
                 ) { status ->
                     _queueState.update { it.copy(statusMessage = status) }
                 }
@@ -538,8 +612,27 @@ class TaskQueueRunner(
                                 } else {
                                     null
                                 }
+                                val screenUnchanged = postSnap != null && postSnap.fingerprint == preSnapshot.fingerprint
+                                if (!outcome.success || screenUnchanged) {
+                                    if (action.id > 0) {
+                                        failedNodeIds.add(action.id)
+                                        lastFailedNodeIds.add(action.id)
+                                    }
+                                    currentFailureReason = if (!outcome.success) {
+                                        "${action.action}(${action.id}) failed"
+                                    } else {
+                                        "${action.action}(${action.id}) left screen unchanged"
+                                    }
+                                    lastFailureReason = currentFailureReason
+                                    sessionMemory.recordFailure(action.id.takeIf { it > 0 }, currentFailureReason)
+                                } else {
+                                    currentFailureReason = ""
+                                    if (action.action == "CLICK_ID" || action.action == "CLICK_NTH_ITEM") {
+                                        sessionMemory.recordClickedItem(action.reason.ifBlank { action.value })
+                                    }
+                                }
                                 val suffix = if (postSnap != null) {
-                                    if (postSnap.fingerprint == preSnapshot.fingerprint) " (screen unchanged)"
+                                    if (screenUnchanged) " (screen unchanged -> auto-regenerating alternative)"
                                     else " (screen updated: ${postSnap.packageName})"
                                 } else {
                                     ""
@@ -571,6 +664,7 @@ class TaskQueueRunner(
             }
             "SEND_MESSAGE" -> "${task.humanSummary()} bheju? OK boliye."
             "DELETE" -> "${task.humanSummary()} delete karu? OK boliye."
+            "LOCK_SCREEN" -> "Phone screen lock karu? OK boliye."
             "PAYMENT" -> "${task.humanSummary()} payment aage badhau? OK boliye."
             else -> "${task.humanSummary()} karu? OK boliye."
         }

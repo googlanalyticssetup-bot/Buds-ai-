@@ -41,7 +41,7 @@ data class ScreenSnapshot(
 class OmniAccessibilityService : AccessibilityService() {
 
     companion object {
-        private const val MAX_SUMMARY_NODES = 40
+        const val MAX_SUMMARY_NODES = 30
         private const val MAX_TREE_DEPTH = 15
         private const val LONG_PRESS_DURATION_MS = 600L
 
@@ -133,6 +133,12 @@ class OmniAccessibilityService : AccessibilityService() {
         }
     }
 
+    fun regenerateAutonomousTask(onCloseOverlay: () -> Unit = {}) {
+        if (::taskQueueRunner.isInitialized) {
+            taskQueueRunner.regenerateCurrentGoal(onCloseOverlay)
+        }
+    }
+
     /**
      * Deterministically clears and recycles every cached AccessibilityNodeInfo reference
      * after each ReAct turn so zero node objects linger in heap memory.
@@ -186,11 +192,21 @@ class OmniAccessibilityService : AccessibilityService() {
         return activeRoot
     }
 
-    // --- 1. Global Device Navigation ---
+    // --- 1. Global Device Navigation & Power / Lock Control ---
     fun goBack(): Boolean = performGlobalAction(GLOBAL_ACTION_BACK)
     fun goHome(): Boolean = performGlobalAction(GLOBAL_ACTION_HOME)
     fun openRecents(): Boolean = performGlobalAction(GLOBAL_ACTION_RECENTS)
     fun openNotifications(): Boolean = performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
+
+    fun lockScreen(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
+        } else {
+            false
+        }
+    }
+
+    fun openPowerMenu(): Boolean = performGlobalAction(GLOBAL_ACTION_POWER_DIALOG)
 
     // --- 2. Human-Like Swipe / Scroll / Tap / Long-Press Gestures ---
     fun scrollDown(): Boolean = scroll(ScrollDirection.DOWN)
@@ -465,6 +481,83 @@ class OmniAccessibilityService : AccessibilityService() {
             } else {
                 false
             }
+        }
+    }
+
+    /**
+     * Universal Nth-Item Clicker (1-based index): works across ANY app (YouTube videos,
+     * My Files documents/PDFs/audio, Chrome search results, WhatsApp chats, Play Store apps).
+     * Collects visible clickable list/content items ordered top-to-bottom while skipping
+     * small header/navigation chrome.
+     */
+    fun clickNthItem(index: Int): Boolean {
+        if (index <= 0) return false
+        return AccessibilityNodeScope().use { scope ->
+            val root = resolveTargetRootNode(scope) ?: return@use false
+            val screenH = resources.displayMetrics.heightPixels.coerceAtLeast(800)
+            val screenW = resources.displayMetrics.widthPixels.coerceAtLeast(400)
+            val minContentTop = (screenH * 0.14f).toInt()
+            val maxContentBottom = (screenH * 0.90f).toInt()
+            val skipChrome = setOf(
+                "back", "navigate up", "search", "more options", "home", "shorts",
+                "subscriptions", "library", "menu", "close", "clear query", "voice search",
+                "notifications", "cast", "filter", "filters", "all", "new tab", "tabs"
+            )
+
+            data class Candidate(val node: AccessibilityNodeInfo, val rect: Rect, val label: String)
+
+            val contentItems = mutableListOf<Candidate>()
+            val allClickable = mutableListOf<Candidate>()
+
+            fun collect(node: AccessibilityNodeInfo, depth: Int) {
+                if (depth > MAX_TREE_DEPTH || !node.isVisibleToUser || contentItems.size >= MAX_SUMMARY_NODES) return
+                val text = node.text?.toString()?.trim().orEmpty()
+                val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                val label = text.ifBlank { desc }
+                val lower = label.lowercase(Locale.ROOT)
+                val rect = Rect()
+                node.getBoundsInScreen(rect)
+
+                val clickableOrParentClickable = node.isClickable ||
+                    (node.parent?.let { p -> scope.track(p)?.isClickable == true } ?: false)
+
+                if (clickableOrParentClickable && !node.isEditable && label.length >= 2 &&
+                    !rect.isEmpty && rect.width() > 40 && rect.height() > 24
+                ) {
+                    val isDup = allClickable.any {
+                        kotlin.math.abs(it.rect.top - rect.top) < 28 &&
+                            kotlin.math.abs(it.rect.left - rect.left) < 40
+                    }
+                    if (!isDup) {
+                        val candidate = Candidate(node, rect, label)
+                        allClickable.add(candidate)
+                        val isLikelyContentRow = rect.top >= minContentTop &&
+                            rect.bottom <= maxContentBottom &&
+                            rect.width() >= (screenW * 0.28f).toInt() &&
+                            lower !in skipChrome &&
+                            label.length >= 4
+                        if (isLikelyContentRow) {
+                            contentItems.add(candidate)
+                        }
+                    }
+                }
+
+                for (i in 0 until node.childCount) {
+                    val child = scope.track(node.getChild(i)) ?: continue
+                    collect(child, depth + 1)
+                }
+            }
+
+            collect(root, 0)
+            val ordered = (if (contentItems.size >= index) contentItems else allClickable)
+                .sortedWith(compareBy<Candidate> { it.rect.top / 48 }.thenBy { it.rect.left })
+
+            val target = ordered.getOrNull(index - 1) ?: return@use false
+            val clicked = performSmartClick(target.node, scope)
+            if (clicked) {
+                com.example.brain.SessionMemory.shared.recordClickedItem(target.label)
+            }
+            clicked
         }
     }
 
@@ -824,7 +917,7 @@ class OmniAccessibilityService : AccessibilityService() {
      * Extracts visible text and clickable button labels from the active foreground app window
      * for voice-controlled automation and screen reading. Recycles 100% of nodes deterministically.
      */
-    fun extractVisibleText(maxEntries: Int = 40): ExtractedScreenText {
+    fun extractVisibleText(maxEntries: Int = MAX_SUMMARY_NODES): ExtractedScreenText {
         return AccessibilityNodeScope().use { scope ->
             val root = resolveTargetRootNode(scope)
                 ?: return@use ExtractedScreenText(
@@ -874,9 +967,17 @@ class OmniAccessibilityService : AccessibilityService() {
         return when (action) {
             is VoiceUiAction.ClickButton -> {
                 val ok = clickButton(action.label)
+                if (ok) com.example.brain.SessionMemory.shared.recordClickedItem(action.label)
                 UiInteractionResult(
                     success = ok,
                     message = if (ok) "${action.label} par click kar diya." else "${action.label} screen par nahi mila."
+                )
+            }
+            is VoiceUiAction.ClickNthItem -> {
+                val ok = clickNthItem(action.index)
+                UiInteractionResult(
+                    success = ok,
+                    message = if (ok) "Item #${action.index} open kar diya." else "Screen par item #${action.index} nahi mila."
                 )
             }
             is VoiceUiAction.ClickByViewId -> {
@@ -926,6 +1027,14 @@ class OmniAccessibilityService : AccessibilityService() {
             VoiceUiAction.OpenNotifications -> {
                 val ok = openNotifications()
                 UiInteractionResult(ok, if (ok) "Notifications panel khol diya." else "Notifications nahi khul paye.")
+            }
+            VoiceUiAction.LockScreen -> {
+                val ok = lockScreen()
+                UiInteractionResult(ok, if (ok) "Screen lock kar di." else "Screen lock Android 9+ me hi supported hai.")
+            }
+            VoiceUiAction.OpenPowerMenu -> {
+                val ok = openPowerMenu()
+                UiInteractionResult(ok, if (ok) "Power menu khol diya." else "Power menu nahi khul paya.")
             }
         }
     }
