@@ -17,7 +17,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
@@ -32,7 +34,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -42,14 +49,21 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.ui.theme.LocalOmniColors
+import kotlinx.coroutines.delay
+import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.sin
 
 /**
  * Adaptive Material 3 glassmorphic container with frosted vertical gradient,
@@ -370,6 +384,177 @@ fun GlassmorphicMicOrb(
                     contentDescription = stringResource(R.string.cd_voice_mic),
                     modifier = Modifier.size(28.dp)
                 )
+            }
+        }
+    }
+}
+
+/**
+ * Maps Android SpeechRecognizer RMS dB values (typically -2f to +10f dB) into a clean 0f..1f level.
+ */
+internal fun normalizeMicRms(rmsDb: Float): Float {
+    if (!rmsDb.isFinite()) return 0f
+    return ((rmsDb + 2f) / 12f).coerceIn(0f, 1f)
+}
+
+/**
+ * Lightweight, zero-allocation audio-reactive waveform visualizer designed for 2-3 GB RAM devices.
+ * - Pre-allocates a single FloatArray of symmetric center-weighted bars (no per-frame heap churn).
+ * - Uses simple rounded Canvas drawLine calls with a cached horizontal gradient brush.
+ * - Completely pauses its animation coroutine when idle (0% CPU/GPU usage when not capturing).
+ */
+@Composable
+fun AudioWaveformVisualizer(
+    isListening: Boolean,
+    isProcessing: Boolean,
+    rmsDb: Float,
+    modifier: Modifier = Modifier,
+    barCount: Int = 23
+) {
+    val omniColors = LocalOmniColors.current
+    val primary = MaterialTheme.colorScheme.primary
+    val secondary = MaterialTheme.colorScheme.secondary
+    val tertiary = MaterialTheme.colorScheme.tertiary
+    val idleBarColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(
+        alpha = if (omniColors.isDark) 0.30f else 0.24f
+    )
+    val a11yDescription = stringResource(R.string.cd_audio_waveform)
+
+    val safeBarCount = remember(barCount) { if (barCount % 2 == 0) barCount + 1 else barCount.coerceAtLeast(7) }
+    val centerIndex = safeBarCount / 2
+
+    // Precomputed bell-curve spatial weights so center bars respond strongest like a real voice wave
+    val spatialWeights = remember(safeBarCount) {
+        FloatArray(safeBarCount) { i ->
+            val normDist = abs(i - centerIndex).toFloat() / centerIndex.coerceAtLeast(1)
+            exp(-2.4 * normDist * normDist).toFloat().coerceIn(0.22f, 1f)
+        }
+    }
+
+    // Single reusable amplitude buffer updated in-place to avoid garbage collection during capture
+    val barLevels = remember(safeBarCount) { FloatArray(safeBarCount) { 0.08f } }
+    var frameTick by remember { mutableIntStateOf(0) }
+
+    val latestRms by rememberUpdatedState(rmsDb)
+
+    LaunchedEffect(isListening, isProcessing) {
+        var phase = 0f
+        var smoothedLevel = 0.08f
+
+        if (!isListening && !isProcessing) {
+            // Smoothly settle bars back to a calm resting line, then stop ticking completely
+            repeat(8) {
+                var stillMoving = false
+                for (i in 0 until safeBarCount) {
+                    barLevels[i] = barLevels[i] * 0.65f + 0.08f * 0.35f
+                    if (abs(barLevels[i] - 0.08f) > 0.01f) stillMoving = true
+                }
+                frameTick++
+                if (!stillMoving) return@LaunchedEffect
+                delay(36L)
+            }
+            for (i in 0 until safeBarCount) barLevels[i] = 0.08f
+            frameTick++
+            return@LaunchedEffect
+        }
+
+        while (true) {
+            phase += if (isListening) 0.42f else 0.24f
+            if (isListening) {
+                val target = normalizeMicRms(latestRms)
+                // Fast attack for immediate feedback, gentle decay for smooth motion
+                val alpha = if (target > smoothedLevel) 0.55f else 0.26f
+                smoothedLevel += (target - smoothedLevel) * alpha
+
+                // Ripple outward from center so spoken syllables travel visibly across the spectrum
+                for (offset in centerIndex downTo 1) {
+                    barLevels[centerIndex + offset] = barLevels[centerIndex + offset - 1] * 0.90f
+                    barLevels[centerIndex - offset] = barLevels[centerIndex - offset + 1] * 0.90f
+                }
+
+                // Subtle idle breathing floor so the user knows the mic is live even during brief pauses
+                val liveFloor = 0.14f + 0.06f * (0.5f + 0.5f * sin(phase))
+                val centerAmplitude = (liveFloor + smoothedLevel * 0.86f).coerceIn(0.10f, 1f)
+                barLevels[centerIndex] = centerAmplitude
+            } else {
+                // Calm traveling shimmer while Gemini AI or local router processes
+                for (i in 0 until safeBarCount) {
+                    val wave = 0.5f + 0.5f * sin(phase - i * 0.45f)
+                    barLevels[i] = (0.14f + wave * 0.36f * spatialWeights[i]).coerceIn(0.10f, 0.72f)
+                }
+            }
+
+            frameTick++
+            delay(40L) // ~25 FPS: crisp visual reactivity at a fraction of 60 FPS GPU cost
+        }
+    }
+
+    val activeBrush = remember(isListening, primary, secondary, tertiary) {
+        if (isListening) {
+            Brush.horizontalGradient(listOf(primary, secondary, primary))
+        } else {
+            Brush.horizontalGradient(listOf(primary.copy(alpha = 0.75f), tertiary, primary.copy(alpha = 0.75f)))
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = omniColors.glassInnerCard,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (isListening) {
+                secondary.copy(alpha = 0.42f)
+            } else {
+                omniColors.glassBorderEdge
+            }
+        ),
+        modifier = modifier
+            .fillMaxWidth()
+            .height(44.dp)
+            .semantics { contentDescription = a11yDescription }
+            .testTag("overlay_waveform_visualizer")
+    ) {
+        Canvas(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 16.dp, vertical = 8.dp)
+        ) {
+            // Read tick inside draw scope so only the Canvas redraws, skipping parent recomposition
+            @Suppress("UNUSED_VARIABLE")
+            val tick = frameTick
+
+            val count = safeBarCount
+            val strokePx = (size.width / (count * 2.15f)).coerceIn(3.5f, 8.5f)
+            val usableWidth = (size.width - strokePx).coerceAtLeast(1f)
+            val stepX = if (count > 1) usableWidth / (count - 1) else 0f
+            val centerY = size.height / 2f
+            val maxHalfHeight = (size.height - strokePx).coerceAtLeast(4f) / 2f
+            val minHalfHeight = (strokePx * 0.35f).coerceAtLeast(2f)
+
+            val isActive = isListening || isProcessing
+            for (i in 0 until count) {
+                val x = strokePx / 2f + i * stepX
+                val weighted = (barLevels[i] * spatialWeights[i]).coerceIn(0.06f, 1f)
+                val halfH = (minHalfHeight + (maxHalfHeight - minHalfHeight) * weighted)
+                    .coerceAtMost(maxHalfHeight)
+
+                if (isActive) {
+                    drawLine(
+                        brush = activeBrush,
+                        start = Offset(x, centerY - halfH),
+                        end = Offset(x, centerY + halfH),
+                        strokeWidth = strokePx,
+                        cap = StrokeCap.Round
+                    )
+                } else {
+                    drawLine(
+                        color = idleBarColor,
+                        start = Offset(x, centerY - minHalfHeight),
+                        end = Offset(x, centerY + minHalfHeight),
+                        strokeWidth = strokePx,
+                        cap = StrokeCap.Round
+                    )
+                }
             }
         }
     }

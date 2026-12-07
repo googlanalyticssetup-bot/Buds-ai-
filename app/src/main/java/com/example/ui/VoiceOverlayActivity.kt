@@ -484,6 +484,15 @@ private fun GlassmorphicVoiceOverlay(
                         overflow = TextOverflow.Ellipsis
                     )
 
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    // Lightweight zero-allocation microphone waveform visualizer
+                    AudioWaveformVisualizer(
+                        isListening = state.isListening,
+                        isProcessing = state.isProcessing,
+                        rmsDb = state.rmsDb
+                    )
+
                     // Assistant Response / Error Frosted Card
                     if (state.statusResponse.isNotBlank()) {
                         Spacer(modifier = Modifier.height(10.dp))

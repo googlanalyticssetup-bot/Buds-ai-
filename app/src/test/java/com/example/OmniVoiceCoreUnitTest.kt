@@ -15,6 +15,7 @@ import com.example.music.MusicCommandParser
 import com.example.music.MusicIntent
 import com.example.music.MusicSource
 import com.example.service.ScopedResourceTracker
+import com.example.ui.normalizeMicRms
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -253,5 +254,16 @@ class OmniVoiceCoreUnitTest {
         assertNull(MusicCommandParser.parse("my files khol kar rename kar buy from rakhe"))
         assertNull(MusicCommandParser.parse("whatsapp khol kar rahul ko message bhejo"))
         assertNull(MusicCommandParser.parse("torch on karo"))
+    }
+
+    @Test
+    fun waveformVisualizer_normalizesSpeechRecognizerRmsSafely() {
+        assertEquals(0f, normalizeMicRms(-2f), 0.001f)
+        assertEquals(0f, normalizeMicRms(-10f), 0.001f)
+        assertEquals(0.5f, normalizeMicRms(4f), 0.001f)
+        assertEquals(1f, normalizeMicRms(10f), 0.001f)
+        assertEquals(1f, normalizeMicRms(24f), 0.001f)
+        assertEquals(0f, normalizeMicRms(Float.NaN), 0.001f)
+        assertEquals(0f, normalizeMicRms(Float.POSITIVE_INFINITY), 0.001f)
     }
 }

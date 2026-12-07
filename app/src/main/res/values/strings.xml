@@ -25,4 +25,5 @@
     <string name="floating_bubble_hint">Tap to speak · Drag to move · Long-press to hide</string>
     <string name="perm_audio_library_title">Local Audio Library</string>
     <string name="perm_audio_library_subtitle">Search &amp; play on-device songs offline (Android 10–15)</string>
+    <string name="cd_audio_waveform">Live microphone audio level visualizer</string>
 </resources>
