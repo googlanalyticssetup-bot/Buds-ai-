@@ -81,11 +81,12 @@ object PermissionHealth {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val rm = ctx.getSystemService(RoleManager::class.java)
             if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_ASSISTANT)) {
-                return rm.isRoleHeld(RoleManager.ROLE_ASSISTANT)
+                if (rm.isRoleHeld(RoleManager.ROLE_ASSISTANT)) return true
             }
         }
         val currentAssistant = Settings.Secure.getString(ctx.contentResolver, "assistant").orEmpty()
-        return currentAssistant.contains(ctx.packageName)
+        val voiceInteraction = Settings.Secure.getString(ctx.contentResolver, "voice_interaction_service").orEmpty()
+        return currentAssistant.contains(ctx.packageName) || voiceInteraction.contains(ctx.packageName)
     }
 
     fun hasAccessibility(): Boolean = OmniAccessibilityService.isEnabled()
@@ -127,6 +128,35 @@ object PermissionHealth {
 
     fun openVoiceAssistantSettings(ctx: Context) {
         safeStartSettings(ctx, Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
+    }
+
+    /**
+     * Opens Google Offline Speech Recognition Pack settings so users can download
+     * Hindi + English (India) offline packs in 1 tap for Stage 2 Google Offline STT.
+     */
+    fun openGoogleOfflineSpeechSettings(ctx: Context) {
+        val candidates = listOf(
+            Intent().setClassName(
+                "com.google.android.tts",
+                "com.google.android.apps.speech.tts.googletts.settings.asr.SettingsActivity"
+            ),
+            Intent().setClassName(
+                "com.google.android.googlequicksearchbox",
+                "com.google.android.voicesearch.greco3.languagepack.InstallActivity"
+            ),
+            Intent("com.google.android.voicesearch.INSTALL_LANGUAGE_PACK"),
+            Intent(Settings.ACTION_VOICE_INPUT_SETTINGS),
+            Intent("com.android.settings.TTS_SETTINGS")
+        )
+        for (intent in candidates) {
+            val started = runCatching {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                ctx.startActivity(intent)
+                true
+            }.getOrDefault(false)
+            if (started) return
+        }
+        safeStartSettings(ctx, Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
     }
 
     @SuppressLint("BatteryLife")

@@ -7,7 +7,9 @@ import com.example.actions.SafeCaller
 import com.example.music.MusicCommandParser
 import com.example.music.MusicIntent
 import com.example.routines.UserPrefsState
-import com.example.setup.DownloadCenter
+import com.example.setup.HardwareProfiler
+import com.example.setup.LlmRuntimeConfig
+import com.omnivoice.agent.setup.DownloadCenter
 import com.google.mediapipe.tasks.genai.llminference.LlmInference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -67,6 +69,7 @@ data class PlannedTask(
     val action: String,
     val target: String = "",
     val value: String = "",
+    val sort: String = "",
     val rawClause: String = "",
     val requiresOk: Boolean = false,
     val status: PlannedTaskStatus = PlannedTaskStatus.PENDING
@@ -76,6 +79,30 @@ data class PlannedTask(
             listOf(action.replace('_', ' ').lowercase(Locale.ROOT), target, value)
                 .filter { it.isNotBlank() }
                 .joinToString(" ")
+        }
+    }
+
+    /**
+     * Synthesizes a clean Hinglish/English command string when a task came from compact LLM JSON
+     * (e.g., `{"action":"TORCH_OFF"}` -> `"torch off"`, `{"action":"PLAY_SONG","target":"youtube","value":"kesariya","sort":"most_viewed"}` -> `"youtube par most viewed kesariya song play karo"`).
+     */
+    fun toExecutableCommand(): String {
+        if (rawClause.isNotBlank()) return rawClause
+        return when (action.uppercase(Locale.ROOT)) {
+            "TORCH_OFF" -> "torch off"
+            "TORCH_ON" -> "torch on"
+            "SET_ALARM", "ALARM" -> if (value.isNotBlank()) "$value alarm lagao" else "alarm lagao"
+            "OPEN_PDF" -> if (target.isNotBlank()) "$target pdf kholo" else if (value.isNotBlank()) "$value pdf kholo" else "pdf kholo"
+            "READ_PDF" -> if (target.isNotBlank()) "$target pdf padh kar sunao" else "pdf padh kar sunao"
+            "PLAY_SONG" -> buildString {
+                if (target.isNotBlank()) append("$target par ")
+                if (sort.equals("most_viewed", ignoreCase = true)) append("most viewed ")
+                if (value.isNotBlank()) append("$value ")
+                append("song play karo")
+            }.trim()
+            "OPEN_APP" -> "open ${target.ifBlank { value }}".trim()
+            "EXTERNAL_LOOP", "EXTERNAL_WORKFLOW" -> listOf(target, value).filter { it.isNotBlank() }.joinToString(" ")
+            else -> listOf(target, value).filter { it.isNotBlank() }.joinToString(" ").ifBlank { action }
         }
     }
 }
@@ -147,6 +174,14 @@ object LocalBrainEngine {
         "PAYMENT"
     )
 
+    private val EXTERNAL_ACTIONS = setOf(
+        "EXTERNAL_LOOP",
+        "EXTERNAL_WORKFLOW",
+        "SEND_MESSAGE",
+        "DELETE",
+        "PAYMENT"
+    )
+
     fun refreshModelAvailability(context: Context) {
         val file = DownloadCenter.getInstalledLocalModelFile(context)
         if (file == null) {
@@ -196,11 +231,14 @@ object LocalBrainEngine {
         }
     }
 
-    private fun scheduleIdleUnload(autoUnloadEnabled: Boolean) {
+    private fun scheduleIdleUnload(
+        autoUnloadEnabled: Boolean,
+        timeoutMs: Long = IDLE_UNLOAD_DELAY_MS
+    ) {
         idleUnloadJob?.cancel()
         if (!autoUnloadEnabled) return
         idleUnloadJob = lifecycleScope.launch {
-            delay(IDLE_UNLOAD_DELAY_MS)
+            delay(timeoutMs)
             withContext(inferenceDispatcher) {
                 unloadModelLocked()
             }
@@ -220,23 +258,40 @@ object LocalBrainEngine {
             return@withContext null
         }
 
+        val runtimeConfig: LlmRuntimeConfig = HardwareProfiler.getRuntimeConfig(context)
+
         if (llmInference != null && loadedModelPath == modelFile.absolutePath) {
-            scheduleIdleUnload(prefs.autoUnloadIdleModel)
+            if (!MemoryManager.getInstance(context).canSafelyRunLlmInference()) {
+                return@withContext null
+            }
+            scheduleIdleUnload(prefs.autoUnloadIdleModel, runtimeConfig.idleUnloadTimeoutMs)
             return@withContext llmInference
+        }
+
+        // Pre-inference OOM guard: abort heavy LLM load when system RAM is critically low
+        val memManager = MemoryManager.getInstance(context)
+        if (!memManager.canSafelyRunLlmInference()) {
+            val avail = memManager.state.value.lastSnapshot.availableRamMb
+            _modelState.value = LocalModelState(
+                status = LocalModelStatus.UNLOADED_IDLE,
+                modelFileName = modelFile.name,
+                detail = "Paused LLM load (low RAM: $avail MB free) — lightweight offline planner active."
+            )
+            return@withContext null
         }
 
         unloadModelLocked()
         _modelState.value = LocalModelState(
             status = LocalModelStatus.LOADING,
             modelFileName = modelFile.name,
-            detail = "Loading ${modelFile.name} into local inference engine…"
+            detail = "Loading ${modelFile.name} (${runtimeConfig.summaryLabel})…"
         )
 
         return@withContext try {
-            val maxTokens = if (prefs.enableDeepThinking) 768 else 384
+            val requestedTokens = if (prefs.enableDeepThinking) runtimeConfig.maxTokens else (runtimeConfig.maxTokens / 2).coerceAtLeast(192)
             val options = LlmInference.LlmInferenceOptions.builder()
                 .setModelPath(modelFile.absolutePath)
-                .setMaxTokens(maxTokens)
+                .setMaxTokens(requestedTokens)
                 .build()
             val instance = LlmInference.createFromOptions(context.applicationContext, options)
             llmInference = instance
@@ -244,9 +299,9 @@ object LocalBrainEngine {
             _modelState.value = LocalModelState(
                 status = LocalModelStatus.LOADED_READY,
                 modelFileName = modelFile.name,
-                detail = "Local LLM active: ${modelFile.name}"
+                detail = "Active (${runtimeConfig.summaryLabel}): ${modelFile.name}"
             )
-            scheduleIdleUnload(prefs.autoUnloadIdleModel)
+            scheduleIdleUnload(prefs.autoUnloadIdleModel, runtimeConfig.idleUnloadTimeoutMs)
             instance
         } catch (t: Throwable) {
             Log.e(TAG, "Failed to load MediaPipe LlmInference: ${t.message}", t)
@@ -341,21 +396,34 @@ object LocalBrainEngine {
         return AgentTurnResult.Success(sanitizeAgentAction(fallback), usedLocalLlm = false)
     }
 
-    private fun buildDecompositionPrompt(userCommand: String, prefs: UserPrefsState): String = """
-You are OmniVoice Local Super-Agent, an offline blind-accessible Android task splitter.
-Split the user's Hinglish/Hindi/English command into a strict JSON object with ordered subtasks.
-Return ONLY raw JSON (no markdown, no explanation):
-{"tasks":[{"id":1,"type":"INTERNAL|EXTERNAL","action":"TORCH|ALARM|VOLUME|WIFI|BLUETOOTH|BATTERY|READ_NOTIFICATIONS|OPEN_PDF|READ_PDF|DOWNLOAD_FILE|OPEN_APP|CALL|PLAY_SONG|EXTERNAL_WORKFLOW","target":"...","value":"...","requires_ok":false}]}
+    internal fun buildDecompositionPrompt(userCommand: String, prefs: UserPrefsState): String = """
+You are OmniVoice Offline Android Task Planner. Convert the Hinglish/Hindi/English command into a strict JSON array of atomic tasks.
+Output ONLY a raw JSON array (no markdown, no commentary).
 
-RULES:
-1. type="INTERNAL" for: TORCH, ALARM, VOLUME, WIFI, BLUETOOTH, BATTERY, READ_NOTIFICATIONS, OPEN_PDF, READ_PDF, DOWNLOAD_FILE, OPEN_APP, CALL, PLAY_SONG.
-2. type="EXTERNAL" for multi-step UI automation inside external apps (e.g., WhatsApp message, YouTube search, renaming files, clicking inside apps).
-3. ALWAYS set requires_ok=true for CALL, SEND_MESSAGE, DELETE, or PAYMENT.
-4. ALWAYS put PLAY_SONG as the LAST task in the array so music is never interrupted.
-5. User Context: ${prefs.asPromptContext()}
+Allowed actions:
+TORCH_ON, TORCH_OFF, SET_ALARM, VOLUME, WIFI, BLUETOOTH, BATTERY, READ_NOTIFICATIONS, OPEN_PDF, READ_PDF, DOWNLOAD_FILE, OPEN_APP, CALL, PLAY_SONG, SEND_MESSAGE, DELETE, PAYMENT, EXTERNAL_LOOP.
 
-User Command: "$userCommand"
-JSON:
+Rules:
+1. Always move PLAY_SONG to the LAST item in the array (strict no-break music rule).
+2. Set "requires_ok":true for CALL, SEND_MESSAGE, DELETE, or PAYMENT.
+3. For YouTube "most viewed", include "sort":"most_viewed".
+4. User Context: ${prefs.asPromptContext()}
+
+Examples:
+Input: "torch band karo aur 6 baje alarm lagao"
+Output: [{"action":"TORCH_OFF"},{"action":"SET_ALARM","value":"06:00"}]
+
+Input: "my files se physics pdf kholo"
+Output: [{"action":"OPEN_PDF","target":"physics"}]
+
+Input: "youtube par most viewed kesariya song play karo"
+Output: [{"action":"PLAY_SONG","target":"youtube","value":"kesariya","sort":"most_viewed"}]
+
+Input: "my files me document ko rename kar buy from rakho"
+Output: [{"action":"EXTERNAL_LOOP","target":"My Files","value":"rename document to buy from"}]
+
+Input: "$userCommand"
+Output:
 """.trimIndent()
 
     private fun buildReActPrompt(
@@ -603,35 +671,131 @@ JSON:
 
     /**
      * Parses a strict JSON task list generated by the local MediaPipe LLM.
+     * Supports BOTH compact raw JSON arrays (`[{"action":"TORCH_OFF"},...]`) and wrapped objects
+     * (`{"tasks":[...]}`) with a resilient pure-Kotlin fallback for small-LLM quirks (e.g. trailing commas)
+     * and JVM unit test environments.
      */
     fun parseTaskQueueJson(rawJson: String, fallbackCommand: String): List<PlannedTask> {
-        val clean = extractFirstJsonObject(rawJson) ?: return emptyList()
-        return runCatching {
-            val root = JSONObject(clean)
-            val arr: JSONArray = root.optJSONArray("tasks") ?: return emptyList()
-            val list = mutableListOf<PlannedTask>()
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                val typeStr = obj.optString("type", "INTERNAL").uppercase(Locale.ROOT)
-                val type = if (typeStr == "EXTERNAL") PlannedTaskType.EXTERNAL else PlannedTaskType.INTERNAL
-                val action = obj.optString("action", "EXTERNAL_WORKFLOW").uppercase(Locale.ROOT).trim()
-                val target = obj.optString("target", "").trim()
-                val value = obj.optString("value", "").trim().ifBlank { target.ifBlank { fallbackCommand } }
-                val reqOk = obj.optBoolean("requires_ok", false) || action in SAFETY_REQUIRED_ACTIONS
-                list.add(
-                    PlannedTask(
-                        id = i + 1,
-                        type = type,
-                        action = action,
-                        target = target,
-                        value = value,
-                        rawClause = value,
-                        requiresOk = reqOk
+        val arr = extractTaskJsonArray(rawJson)
+        val parsedViaOrgJson = if (arr != null) {
+            runCatching {
+                val list = mutableListOf<PlannedTask>()
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    list.add(
+                        buildPlannedTaskFromFields(
+                            index = i + 1,
+                            actionRaw = obj.optString("action", "EXTERNAL_LOOP"),
+                            explicitTypeRaw = obj.optString("type", ""),
+                            target = obj.optString("target", ""),
+                            value = obj.optString("value", ""),
+                            sort = obj.optString("sort", ""),
+                            requiresOkRaw = obj.optBoolean("requires_ok", false),
+                            fallbackCommand = fallbackCommand
+                        )
                     )
-                )
+                }
+                list
+            }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+
+        if (parsedViaOrgJson.isNotEmpty()) return parsedViaOrgJson
+        return parseTaskObjectsFallback(rawJson, fallbackCommand)
+    }
+
+    private fun buildPlannedTaskFromFields(
+        index: Int,
+        actionRaw: String,
+        explicitTypeRaw: String,
+        target: String,
+        value: String,
+        sort: String,
+        requiresOkRaw: Boolean,
+        fallbackCommand: String
+    ): PlannedTask {
+        val action = actionRaw.uppercase(Locale.ROOT).trim().ifBlank { "EXTERNAL_LOOP" }
+        val explicitType = explicitTypeRaw.uppercase(Locale.ROOT).trim()
+        val type = when {
+            explicitType == "EXTERNAL" -> PlannedTaskType.EXTERNAL
+            explicitType == "INTERNAL" -> PlannedTaskType.INTERNAL
+            action in EXTERNAL_ACTIONS -> PlannedTaskType.EXTERNAL
+            else -> PlannedTaskType.INTERNAL
+        }
+        val cleanTarget = target.trim()
+        val cleanValue = value.trim()
+        val cleanSort = sort.trim()
+        val reqOk = requiresOkRaw || action in SAFETY_REQUIRED_ACTIONS
+
+        val task = PlannedTask(
+            id = index,
+            type = type,
+            action = action,
+            target = cleanTarget,
+            value = cleanValue,
+            sort = cleanSort,
+            rawClause = "",
+            requiresOk = reqOk
+        )
+        val synthesizedClause = task.toExecutableCommand().ifBlank { fallbackCommand }
+        return task.copy(rawClause = synthesizedClause)
+    }
+
+    private fun parseTaskObjectsFallback(rawJson: String, fallbackCommand: String): List<PlannedTask> {
+        val cleaned = rawJson.trim()
+            .removePrefix("```json")
+            .removePrefix("```")
+            .removeSuffix("```")
+            .trim()
+        if (cleaned.isEmpty()) return emptyList()
+
+        val objRegex = Regex("""\{[^{}]*"action"\s*:\s*"[^"]+"[^{}]*\}""", RegexOption.IGNORE_CASE)
+        val fieldRegex = Regex(""""([a-zA-Z_]+)"\s*:\s*(?:"([^"]*)"|(true|false))""")
+        val matches = objRegex.findAll(cleaned).toList()
+        if (matches.isEmpty()) return emptyList()
+
+        return matches.mapIndexed { idx, match ->
+            val fields = mutableMapOf<String, String>()
+            fieldRegex.findAll(match.value).forEach { m ->
+                val key = m.groupValues[1].lowercase(Locale.ROOT)
+                val strVal = m.groupValues[2].ifEmpty { m.groupValues[3] }
+                fields[key] = strVal
             }
-            list
-        }.getOrDefault(emptyList())
+            buildPlannedTaskFromFields(
+                index = idx + 1,
+                actionRaw = fields["action"].orEmpty(),
+                explicitTypeRaw = fields["type"].orEmpty(),
+                target = fields["target"].orEmpty(),
+                value = fields["value"].orEmpty(),
+                sort = fields["sort"].orEmpty(),
+                requiresOkRaw = fields["requires_ok"].equals("true", ignoreCase = true),
+                fallbackCommand = fallbackCommand
+            )
+        }
+    }
+
+    private fun extractTaskJsonArray(raw: String): JSONArray? {
+        val cleaned = raw.trim()
+            .removePrefix("```json")
+            .removePrefix("```")
+            .removeSuffix("```")
+            .trim()
+        if (cleaned.isEmpty()) return null
+
+        // 1. Prefer direct JSON array `[...]` (compact few-shot format)
+        val arrStart = cleaned.indexOf('[')
+        val objStart = cleaned.indexOf('{')
+        if (arrStart >= 0 && (objStart < 0 || arrStart < objStart)) {
+            val arrEnd = cleaned.lastIndexOf(']')
+            if (arrEnd > arrStart) {
+                runCatching { return JSONArray(cleaned.substring(arrStart, arrEnd + 1)) }
+            }
+        }
+
+        // 2. Fallback to wrapped object `{"tasks":[...]}`
+        val objJson = extractFirstJsonObject(cleaned) ?: return null
+        return runCatching { JSONObject(objJson).optJSONArray("tasks") }.getOrNull()
     }
 
     /**

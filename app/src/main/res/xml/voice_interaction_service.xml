@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <voice-interaction-service xmlns:android="http://schemas.android.com/apk/res/android"
-    android:sessionService="com.example.service.OmniVoiceSessionService"
+    android:recognitionService="com.omnivoice.agent.service.OmniRecognitionService"
+    android:sessionService="com.omnivoice.agent.service.OmniVoiceSessionService"
     android:supportsAssist="true"
     android:supportsLaunchVoiceAssistFromKeyguard="true"
     android:supportsLocalInteraction="true" />

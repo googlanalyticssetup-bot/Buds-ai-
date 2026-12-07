@@ -49,9 +49,9 @@ import androidx.compose.ui.unit.dp
 import com.example.actions.PdfReadingState
 import com.example.brain.LocalModelState
 import com.example.brain.LocalModelStatus
-import com.example.setup.DownloadCenterState
-import com.example.setup.DownloadStatus
 import com.example.ui.theme.LocalOmniColors
+import com.omnivoice.agent.setup.DownloadCenterState
+import com.omnivoice.agent.setup.DownloadStatus
 import java.util.Locale
 
 /**
@@ -63,7 +63,10 @@ fun OfflineSetupCard(
     downloadState: DownloadCenterState,
     localModelState: LocalModelState,
     onDownloadSpeechPack: () -> Unit,
+    onCancelSpeechDownload: () -> Unit,
+    onOpenGoogleOfflineSpeechPack: () -> Unit,
     onDownloadLocalModel: () -> Unit,
+    onCancelLocalModelDownload: () -> Unit,
     onImportLocalModel: () -> Unit,
     onUnloadLocalModel: () -> Unit,
     onPickPdfToRead: () -> Unit,
@@ -104,10 +107,9 @@ fun OfflineSetupCard(
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         if (profile != null) {
-                            val ramTxt = String.format(Locale.US, "%.1f GB RAM", profile.totalRamGb)
-                            val freeGb = String.format(Locale.US, "%.1f GB free", profile.freeStorageMb / 1024.0)
+                            val ramTxt = String.format(Locale.US, "%.1f GB RAM (%d MB free)", profile.totalRamGb, profile.availableRamMb)
                             Text(
-                                text = "$ramTxt · $freeGb · Auto-tier: ${profile.recommendedTier.displayName}",
+                                text = "$ramTxt · ${profile.cpuCores} cores · ${profile.llmConfig.summaryLabel}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -162,18 +164,27 @@ fun OfflineSetupCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                if (downloadState.speechPack.status == DownloadStatus.DOWNLOADING ||
-                    downloadState.speechPack.status == DownloadStatus.UNPACKING
-                ) {
+                if (downloadState.speechPack.status.isActiveTransfer) {
                     Spacer(modifier = Modifier.height(6.dp))
                     LinearProgressIndicator(
                         progress = { downloadState.speechPack.progressPercent / 100f },
                         modifier = Modifier.fillMaxWidth()
                     )
+                    if (downloadState.speechPack.status != DownloadStatus.UNPACKING) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        OutlinedButton(
+                            onClick = onCancelSpeechDownload,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("cancel_vosk_speech_button")
+                        ) {
+                            Text("Cancel Speech Pack Download")
+                        }
+                    }
                 }
                 if (downloadState.speechPack.status != DownloadStatus.READY &&
-                    downloadState.speechPack.status != DownloadStatus.DOWNLOADING &&
-                    downloadState.speechPack.status != DownloadStatus.UNPACKING
+                    !downloadState.speechPack.status.isActiveTransfer
                 ) {
                     Spacer(modifier = Modifier.height(8.dp))
                     FilledTonalButton(
@@ -189,8 +200,28 @@ fun OfflineSetupCard(
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Download Offline Speech Pack (42 MB)")
+                        Text("Download Vosk Wake-Word Pack (~42 MB)")
                     }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = onOpenGoogleOfflineSpeechPack,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("open_google_offline_speech_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.RecordVoiceOver,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Google Offline Speech Pack (Hindi + en-IN)",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
 
@@ -233,7 +264,7 @@ fun OfflineSetupCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
-                if (downloadState.localLlm.status == DownloadStatus.DOWNLOADING) {
+                if (downloadState.localLlm.status.isActiveTransfer) {
                     Spacer(modifier = Modifier.height(6.dp))
                     LinearProgressIndicator(
                         progress = { downloadState.localLlm.progressPercent / 100f },
@@ -247,7 +278,18 @@ fun OfflineSetupCard(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    if (downloadState.localLlm.status != DownloadStatus.DOWNLOADING) {
+                    if (downloadState.localLlm.status.isActiveTransfer) {
+                        OutlinedButton(
+                            onClick = onCancelLocalModelDownload,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("cancel_local_llm_button")
+                        ) {
+                            Text("Cancel Download", maxLines = 1)
+                        }
+                    } else {
                         Button(
                             onClick = onDownloadLocalModel,
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),

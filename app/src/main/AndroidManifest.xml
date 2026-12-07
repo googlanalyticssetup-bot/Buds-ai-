@@ -14,6 +14,7 @@
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
@@ -70,6 +71,8 @@
         </intent>
         <package android:name="com.google.android.youtube" />
         <package android:name="com.android.chrome" />
+        <package android:name="com.google.android.tts" />
+        <package android:name="com.google.android.googlequicksearchbox" />
     </queries>
 
     <application
@@ -104,6 +107,10 @@
                 <action android:name="android.intent.action.ASSIST" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VOICE_COMMAND" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
         </activity>
 
         <!-- 2. Translucent Glassmorphic On-Demand Voice Overlay -->
@@ -114,10 +121,11 @@
             android:launchMode="singleTask"
             android:theme="@style/Theme.OmniVoice.TranslucentOverlay" />
 
-        <!-- 3. Default Digital Assistant Voice Interaction Services -->
+        <!-- 3. Default Digital Assistant Voice Interaction & Recognition Services -->
         <service
-            android:name=".service.OmniVoiceInteractionService"
+            android:name="com.omnivoice.agent.service.OmniVoiceInteractionService"
             android:exported="true"
+            android:label="@string/app_name"
             android:permission="android.permission.BIND_VOICE_INTERACTION">
             <meta-data
                 android:name="android.voice_interaction"
@@ -128,9 +136,24 @@
         </service>
 
         <service
-            android:name=".service.OmniVoiceSessionService"
+            android:name="com.omnivoice.agent.service.OmniVoiceSessionService"
             android:exported="true"
             android:permission="android.permission.BIND_VOICE_INTERACTION" />
+
+        <service
+            android:name="com.omnivoice.agent.service.OmniRecognitionService"
+            android:exported="true"
+            android:label="@string/recognition_service_label">
+            <intent-filter>
+                <action android:name="android.speech.RecognitionService" />
+            </intent-filter>
+        </service>
+
+        <!-- 3b. Stage 1 Always-On "OK" Wake-Word Foreground Microphone Service -->
+        <service
+            android:name="com.omnivoice.agent.service.WakeWordService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
 
         <!-- 4. Fingers Engine (Lightweight Accessibility Automation Service) -->
         <service

@@ -26,4 +26,8 @@
     <string name="perm_audio_library_title">Audio &amp; PDF Storage</string>
     <string name="perm_audio_library_subtitle">Search local songs &amp; PDFs offline (SAF fallback built-in)</string>
     <string name="cd_audio_waveform">Live microphone audio level visualizer</string>
+    <string name="recognition_service_label">OmniVoice Offline Speech Recognizer</string>
+    <string name="wake_word_start">Enable Always-On \"OK\" Wake-Word</string>
+    <string name="wake_word_stop">Stop \"OK\" Wake-Word Listener</string>
+    <string name="google_offline_speech_pack">Download Google Offline Speech Pack (Hindi + en-IN)</string>
 </resources>

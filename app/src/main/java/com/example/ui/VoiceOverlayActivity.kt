@@ -103,6 +103,7 @@ import com.example.speech.SpeechManager
 import com.example.ui.theme.AppThemeMode
 import com.example.ui.theme.LocalOmniColors
 import com.example.ui.theme.OmniVoiceTheme
+import com.omnivoice.agent.service.WakeWordService
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -117,11 +118,15 @@ class VoiceOverlayActivity : ComponentActivity() {
         const val EXTRA_AUTO_LISTEN = "extra_auto_listen"
         const val EXTRA_RESUME_SAFETY_GATE = "extra_resume_safety_gate"
         const val EXTRA_SAFETY_PROMPT = "extra_safety_prompt"
+        const val EXTRA_USE_GOOGLE_OFFLINE_STT = "extra_use_google_offline_stt"
+        const val EXTRA_FROM_WAKE_WORD = "extra_from_wake_word"
     }
 
     private var speechManager: SpeechManager? = null
     private lateinit var coordinator: OmniCommandCoordinator
     private lateinit var prefsRepository: UserPreferencesRepository
+    private var preferGoogleOfflineStt: Boolean = true
+    private var launchedFromWakeWord: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -129,6 +134,8 @@ class VoiceOverlayActivity : ComponentActivity() {
         applyGlassBackdropBlurIfSupported()
 
         prefsRepository = UserPreferencesRepository(this)
+        preferGoogleOfflineStt = intent?.getBooleanExtra(EXTRA_USE_GOOGLE_OFFLINE_STT, true) ?: true
+        launchedFromWakeWord = intent?.getBooleanExtra(EXTRA_FROM_WAKE_WORD, false) ?: false
 
         coordinator = OmniCommandCoordinator(
             context = this,
@@ -141,7 +148,11 @@ class VoiceOverlayActivity : ComponentActivity() {
             },
             onReopenMic = {
                 val lang = coordinator.uiState.value.languageCode
-                speechManager?.startListening(lang)
+                speechManager?.startListening(
+                    languageCode = lang,
+                    playHapticCue = true,
+                    preferGoogleOfflineStt = preferGoogleOfflineStt
+                )
             },
             onDismissOverlay = {
                 // NO-BREAK RULE: release mic & TTS immediately so music audio focus is never interrupted
@@ -224,19 +235,40 @@ class VoiceOverlayActivity : ComponentActivity() {
                         onFinalResult = { coordinator.handleCommand(it, autoDismissOnUiAutomation = true) },
                         onListeningStateChanged = { coordinator.updateListening(it) },
                         onRmsChanged = { coordinator.updateRms(it) },
-                        onError = { coordinator.updateSpeechError(it) }
+                        onError = { errMsg ->
+                            coordinator.updateSpeechError(errMsg)
+                            // If triggered by "OK" wake-word and user stayed silent/timed out, close overlay & resume Stage 1
+                            if (launchedFromWakeWord &&
+                                (errMsg.contains("nahi sunai", ignoreCase = true) || errMsg.contains("Samajh nahi", ignoreCase = true))
+                            ) {
+                                window.decorView.postDelayed({
+                                    if (!isFinishing && !coordinator.uiState.value.isListening && !coordinator.uiState.value.isProcessing) {
+                                        finish()
+                                    }
+                                }, 1_800L)
+                            }
+                        }
                     )
                     speechManager = mgr
 
                     if (resumeSafetyGate && safetyPromptExtra.isNotBlank()) {
                         mgr.speak(safetyPromptExtra) {
                             if (hasMicPermission) {
-                                mgr.startListening(coordinator.uiState.value.languageCode)
+                                mgr.startListening(
+                                    languageCode = coordinator.uiState.value.languageCode,
+                                    playHapticCue = false,
+                                    preferGoogleOfflineStt = preferGoogleOfflineStt
+                                )
                             }
                         }
                     } else if (autoListen) {
                         if (hasMicPermission) {
-                            mgr.startListening(coordinator.uiState.value.languageCode)
+                            mgr.startListening(
+                                languageCode = coordinator.uiState.value.languageCode,
+                                // WakeWordService already fired the 50ms silent vibration on Stage 1 -> Stage 2 handoff
+                                playHapticCue = !launchedFromWakeWord,
+                                preferGoogleOfflineStt = preferGoogleOfflineStt
+                            )
                         } else {
                             micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                         }
@@ -298,6 +330,8 @@ class VoiceOverlayActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        preferGoogleOfflineStt = intent.getBooleanExtra(EXTRA_USE_GOOGLE_OFFLINE_STT, true)
+        launchedFromWakeWord = intent.getBooleanExtra(EXTRA_FROM_WAKE_WORD, false)
         val resumeGate = intent.getBooleanExtra(EXTRA_RESUME_SAFETY_GATE, false)
         val prompt = intent.getStringExtra(EXTRA_SAFETY_PROMPT).orEmpty()
         val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
@@ -306,14 +340,30 @@ class VoiceOverlayActivity : ComponentActivity() {
         if (resumeGate && prompt.isNotBlank()) {
             speechManager?.speak(prompt) {
                 if (hasMic) {
-                    speechManager?.startListening(coordinator.uiState.value.languageCode)
+                    speechManager?.startListening(
+                        languageCode = coordinator.uiState.value.languageCode,
+                        playHapticCue = false,
+                        preferGoogleOfflineStt = preferGoogleOfflineStt
+                    )
                 }
             }
         } else if (resumeGate || intent.getBooleanExtra(EXTRA_AUTO_LISTEN, false)) {
             if (hasMic) {
-                speechManager?.startListening(coordinator.uiState.value.languageCode)
+                speechManager?.startListening(
+                    languageCode = coordinator.uiState.value.languageCode,
+                    playHapticCue = !launchedFromWakeWord,
+                    preferGoogleOfflineStt = preferGoogleOfflineStt
+                )
             }
         }
+    }
+
+    override fun onDestroy() {
+        // Automatically resume Stage 1 always-on "OK" WakeWordService once Stage 2 overlay closes
+        if (!TaskQueueRunner.queueState.value.isRunning && TaskQueueRunner.queueState.value.pendingGate == null) {
+            WakeWordService.resumeAfterCommand(applicationContext, delayMs = 450L)
+        }
+        super.onDestroy()
     }
 
     private fun applyGlassBackdropBlurIfSupported() {

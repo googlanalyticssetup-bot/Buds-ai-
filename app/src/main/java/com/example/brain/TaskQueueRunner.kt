@@ -13,6 +13,7 @@ import com.example.routines.UserPrefsState
 import com.example.service.OmniAccessibilityService
 import com.example.speech.HapticFeedback
 import com.example.ui.VoiceOverlayActivity
+import com.omnivoice.agent.service.WakeWordService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -412,8 +413,8 @@ class TaskQueueRunner(
             }
 
             else -> {
-                val cmd = task.rawClause.ifBlank { task.value }
-                val res = withContext(Dispatchers.Main) { localRouter.route(cmd) }
+                val cmd = task.toExecutableCommand()
+                val res = withContext(Dispatchers.Main) { localRouter.route(cmd, allowCompoundBypass = false) }
                 if (res.handled) {
                     InternalTaskOutcome(
                         success = true,
@@ -629,8 +630,14 @@ class TaskQueueRunner(
         )
         if (!suppressAudio) {
             if (isError) HapticFeedback.buzzError(appContext) else HapticFeedback.buzzQueueComplete(appContext)
-            if (message.isNotBlank()) speakAsync(message)
+            if (message.isNotBlank()) {
+                speakAsync(message) {
+                    WakeWordService.resumeAfterCommand(appContext, delayMs = 300L)
+                }
+                return
+            }
         }
+        WakeWordService.resumeAfterCommand(appContext, delayMs = 300L)
     }
 
     private fun markTaskStatus(index: Int, status: PlannedTaskStatus) {

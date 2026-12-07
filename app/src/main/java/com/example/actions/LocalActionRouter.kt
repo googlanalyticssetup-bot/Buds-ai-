@@ -8,6 +8,7 @@ import com.example.music.OmniMusicPlaybackService
 import com.example.music.SmartMusicController
 import com.example.service.OmniAccessibilityService
 import com.example.service.OmniNotificationListener
+import com.example.service.VoiceUiCommandParser
 import java.util.Locale
 
 enum class ExecutionTier(val badgeLabel: String) {
@@ -224,7 +225,7 @@ class LocalActionRouter(
         }
 
         // 7. Direct Accessibility Finger Controls (Offline Zero-Latency)
-        routeFingerCommand(rawCommand, cmd)?.let { return it }
+        routeFingerCommand(rawCommand)?.let { return it }
 
         // 8. Open Any Installed App (Single-step app launch)
         if (cmd.startsWith("open ") || cmd.startsWith("launch ") || cmd.startsWith("start ") ||
@@ -238,96 +239,20 @@ class LocalActionRouter(
         return ActionResult(false, "")
     }
 
-    private fun routeFingerCommand(rawCommand: String, cmd: String): ActionResult? {
+    private fun routeFingerCommand(rawCommand: String): ActionResult? {
+        val action = VoiceUiCommandParser.parse(rawCommand) ?: return null
         val acc = OmniAccessibilityService.instance
-
-        if (cmd == "back" || cmd == "go back" || cmd.contains("back jao") ||
-            cmd.contains("peeche jao") || cmd.contains("wapas jao")
-        ) {
-            if (acc == null) return ActionResult(true, "Pehle Accessibility Fingers Engine on karein.", ExecutionTier.FINGERS_ENGINE)
-            return ActionResult(true, if (acc.goBack()) "Back kar diya." else "Back nahi ho paya.", ExecutionTier.FINGERS_ENGINE)
-        }
-
-        if (cmd == "home" || cmd == "go home" || cmd == "home screen" || cmd.contains("home jao")) {
-            if (acc == null) return ActionResult(true, "Pehle Accessibility Fingers Engine on karein.", ExecutionTier.FINGERS_ENGINE)
-            return ActionResult(true, if (acc.goHome()) "Home screen par aa gaya." else "Home nahi khul paya.", ExecutionTier.FINGERS_ENGINE)
-        }
-
-        if (cmd == "recents" || cmd == "recent apps" || cmd.contains("recent apps kholo")) {
-            if (acc == null) return ActionResult(true, "Pehle Accessibility Fingers Engine on karein.", ExecutionTier.FINGERS_ENGINE)
-            return ActionResult(true, if (acc.openRecents()) "Recent apps khol diye." else "Recent apps nahi khul paye.", ExecutionTier.FINGERS_ENGINE)
-        }
-
-        if (cmd == "notifications" || cmd.contains("notifications kholo") || cmd.contains("notification panel")) {
-            if (acc == null) return ActionResult(true, "Pehle Accessibility Fingers Engine on karein.", ExecutionTier.FINGERS_ENGINE)
-            return ActionResult(true, if (acc.openNotifications()) "Notifications panel khol diya." else "Notifications nahi khul paye.", ExecutionTier.FINGERS_ENGINE)
-        }
-
-        if (cmd.contains("scroll down") || cmd.contains("neeche scroll") || cmd.contains("niche scroll") ||
-            cmd.contains("neeche karo") || cmd.contains("next reel") || cmd.contains("agla video")
-        ) {
-            if (acc == null) return ActionResult(true, "Pehle Accessibility Fingers Engine on karein.", ExecutionTier.FINGERS_ENGINE)
-            return ActionResult(true, if (acc.scrollDown()) "Neeche scroll kar diya." else "Scroll nahi ho paya.", ExecutionTier.FINGERS_ENGINE)
-        }
-
-        if (cmd.contains("scroll up") || cmd.contains("upar scroll") || cmd.contains("upar karo") ||
-            cmd.contains("pichla video") || cmd.contains("previous reel")
-        ) {
-            if (acc == null) return ActionResult(true, "Pehle Accessibility Fingers Engine on karein.", ExecutionTier.FINGERS_ENGINE)
-            return ActionResult(true, if (acc.scrollUp()) "Upar scroll kar diya." else "Scroll nahi ho paya.", ExecutionTier.FINGERS_ENGINE)
-        }
-
-        if (cmd.contains("swipe left") || cmd.contains("left swipe")) {
-            if (acc == null) return ActionResult(true, "Pehle Accessibility Fingers Engine on karein.", ExecutionTier.FINGERS_ENGINE)
-            return ActionResult(true, if (acc.swipeLeft()) "Left swipe kar diya." else "Swipe nahi ho paya.", ExecutionTier.FINGERS_ENGINE)
-        }
-
-        if (cmd.contains("swipe right") || cmd.contains("right swipe")) {
-            if (acc == null) return ActionResult(true, "Pehle Accessibility Fingers Engine on karein.", ExecutionTier.FINGERS_ENGINE)
-            return ActionResult(true, if (acc.swipeRight()) "Right swipe kar diya." else "Swipe nahi ho paya.", ExecutionTier.FINGERS_ENGINE)
-        }
-
-        if (cmd.contains("screen padho") || cmd.contains("read screen") || cmd.contains("screen par kya hai")) {
-            if (acc == null) return ActionResult(true, "Pehle Accessibility Fingers Engine on karein.", ExecutionTier.FINGERS_ENGINE)
-            return ActionResult(true, acc.readScreenSummaryOutLoud(), ExecutionTier.FINGERS_ENGINE)
-        }
-
-        if (cmd.startsWith("click ") || cmd.startsWith("tap ") || cmd.endsWith(" par click karo") ||
-            cmd.endsWith(" par click") || cmd.endsWith(" daba do")
-        ) {
-            if (acc == null) return ActionResult(true, "Pehle Accessibility Fingers Engine on karein.", ExecutionTier.FINGERS_ENGINE)
-            val target = cmd
-                .removePrefix("click ")
-                .removePrefix("tap ")
-                .removeSuffix(" par click karo")
-                .removeSuffix(" par click")
-                .removeSuffix(" daba do")
-                .trim()
-            if (target.isNotEmpty()) {
-                return ActionResult(
-                    true,
-                    if (acc.clickByText(target)) "$target par click kar diya." else "$target screen par nahi mila.",
-                    ExecutionTier.FINGERS_ENGINE
-                )
-            }
-        }
-
-        if (cmd.startsWith("type ") || cmd.startsWith("likho ") || cmd.endsWith(" likho")) {
-            if (acc == null) return ActionResult(true, "Pehle Accessibility Fingers Engine on karein.", ExecutionTier.FINGERS_ENGINE)
-            val textToType = when {
-                cmd.startsWith("type ") || cmd.startsWith("likho ") -> rawCommand.substringAfter(" ", "").trim()
-                else -> rawCommand.dropLast(" likho".length).trim()
-            }
-            if (textToType.isNotEmpty()) {
-                return ActionResult(
-                    true,
-                    if (acc.typeInFocusedOrHint(textToType = textToType)) "Type kar diya: $textToType" else "Screen par koi typing box nahi mila.",
-                    ExecutionTier.FINGERS_ENGINE
-                )
-            }
-        }
-
-        return null
+            ?: return ActionResult(
+                handled = true,
+                feedback = "Pehle Accessibility Fingers Engine on karein.",
+                tier = ExecutionTier.FINGERS_ENGINE
+            )
+        val result = acc.executeVoiceUiAction(action)
+        return ActionResult(
+            handled = true,
+            feedback = result.message,
+            tier = ExecutionTier.FINGERS_ENGINE
+        )
     }
 
     companion object {

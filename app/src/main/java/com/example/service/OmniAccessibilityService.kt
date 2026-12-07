@@ -11,6 +11,7 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.example.brain.LocalBrainEngine
+import com.example.brain.MemoryManager
 import com.example.brain.TaskQueueRunner
 import com.example.routines.UserPrefsState
 import kotlinx.coroutines.CoroutineScope
@@ -63,6 +64,7 @@ class OmniAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         taskQueueRunner = TaskQueueRunner(this, serviceScope)
         instance = this
+        MemoryManager.getInstance(applicationContext).startMonitoring()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -78,6 +80,7 @@ class OmniAccessibilityService : AccessibilityService() {
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
             clearNodeCache()
             LocalBrainEngine.trimMemory()
+            MemoryManager.getInstance(applicationContext).checkMemoryNow()
         }
     }
 
@@ -85,9 +88,11 @@ class OmniAccessibilityService : AccessibilityService() {
         super.onLowMemory()
         clearNodeCache()
         LocalBrainEngine.trimMemory()
+        MemoryManager.getInstance(applicationContext).checkMemoryNow()
     }
 
     override fun onDestroy() {
+        MemoryManager.getInstance(applicationContext).stopMonitoring()
         youtubeFallbackJob?.cancel()
         youtubeFallbackJob = null
         if (::taskQueueRunner.isInitialized) {
@@ -188,10 +193,67 @@ class OmniAccessibilityService : AccessibilityService() {
     fun openNotifications(): Boolean = performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
 
     // --- 2. Human-Like Swipe / Scroll / Tap / Long-Press Gestures ---
-    fun scrollDown(): Boolean = swipeScreen("DOWN")
-    fun scrollUp(): Boolean = swipeScreen("UP")
-    fun swipeLeft(): Boolean = swipeScreen("LEFT")
-    fun swipeRight(): Boolean = swipeScreen("RIGHT")
+    fun scrollDown(): Boolean = scroll(ScrollDirection.DOWN)
+    fun scrollUp(): Boolean = scroll(ScrollDirection.UP)
+    fun swipeLeft(): Boolean = scroll(ScrollDirection.LEFT)
+    fun swipeRight(): Boolean = scroll(ScrollDirection.RIGHT)
+
+    /**
+     * Performs a scroll in [direction]. For vertical scrolling (`DOWN`/`UP`), tries native
+     * `ACTION_SCROLL_FORWARD`/`ACTION_SCROLL_BACKWARD` on the active scrollable container first
+     * for maximum accuracy in lists, settings, and WebViews, falling back cleanly to a touch swipe.
+     */
+    fun scroll(direction: ScrollDirection): Boolean {
+        val nativeAction = when (direction) {
+            ScrollDirection.DOWN -> AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+            ScrollDirection.UP -> AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+            ScrollDirection.LEFT, ScrollDirection.RIGHT -> null
+        }
+
+        if (nativeAction != null) {
+            val scrolledViaNode = AccessibilityNodeScope().use { scope ->
+                val root = resolveTargetRootNode(scope) ?: return@use false
+                val scrollable = findPrimaryScrollableNode(root, scope, depth = 0) ?: return@use false
+                scrollable.performAction(nativeAction)
+            }
+            if (scrolledViaNode) return true
+        }
+
+        return swipeScreen(direction.name)
+    }
+
+    private fun findPrimaryScrollableNode(
+        node: AccessibilityNodeInfo,
+        scope: AccessibilityNodeScope,
+        depth: Int
+    ): AccessibilityNodeInfo? {
+        if (depth > MAX_TREE_DEPTH || !node.isVisibleToUser) return null
+
+        var bestNode: AccessibilityNodeInfo? = null
+        var bestArea = 0L
+
+        if (node.isScrollable) {
+            val rect = Rect()
+            node.getBoundsInScreen(rect)
+            if (!rect.isEmpty) {
+                bestNode = node
+                bestArea = rect.width().toLong() * rect.height().toLong()
+            }
+        }
+
+        for (i in 0 until node.childCount) {
+            val child = scope.track(node.getChild(i)) ?: continue
+            val candidate = findPrimaryScrollableNode(child, scope, depth + 1) ?: continue
+            val rect = Rect()
+            candidate.getBoundsInScreen(rect)
+            val area = rect.width().toLong() * rect.height().toLong()
+            if (bestNode == null || area > bestArea) {
+                bestNode = candidate
+                bestArea = area
+            }
+        }
+        return bestNode
+    }
 
     fun swipeScreen(direction: String): Boolean {
         val metrics = resources.displayMetrics
@@ -513,7 +575,25 @@ class OmniAccessibilityService : AccessibilityService() {
         return null
     }
 
-    // --- 5. Smart Click Engine (Exact -> Partial -> Clickable Parent -> Center Tap) ---
+    // --- 5. Smart Click Engine (Button-Priority -> Exact -> Partial -> Clickable Parent -> Center Tap) ---
+    /**
+     * Clicks a button or interactive UI control matching [label] in the foreground app.
+     * Prioritizes actual clickable button/action elements before falling back to any text node.
+     */
+    fun clickButton(label: String): Boolean {
+        val cleanQuery = label.lowercase(Locale.ROOT).trim()
+        if (cleanQuery.isEmpty()) return false
+        return AccessibilityNodeScope().use { scope ->
+            val root = resolveTargetRootNode(scope) ?: return@use false
+            val matched = findBestButtonNode(root, scope, cleanQuery, exactOnly = true, depth = 0)
+                ?: findBestButtonNode(root, scope, cleanQuery, exactOnly = false, depth = 0)
+                ?: findBestNodeByText(root, scope, cleanQuery, exactOnly = true, depth = 0)
+                ?: findBestNodeByText(root, scope, cleanQuery, exactOnly = false, depth = 0)
+                ?: return@use false
+            performSmartClick(matched, scope)
+        }
+    }
+
     fun clickByText(query: String): Boolean {
         val cleanQuery = query.lowercase(Locale.ROOT).trim()
         if (cleanQuery.isEmpty()) return false
@@ -524,6 +604,38 @@ class OmniAccessibilityService : AccessibilityService() {
                 ?: return@use false
             performSmartClick(matched, scope)
         }
+    }
+
+    private fun findBestButtonNode(
+        node: AccessibilityNodeInfo,
+        scope: AccessibilityNodeScope,
+        query: String,
+        exactOnly: Boolean,
+        depth: Int
+    ): AccessibilityNodeInfo? {
+        if (depth > MAX_TREE_DEPTH || !node.isVisibleToUser) return null
+        val className = node.className?.toString().orEmpty()
+        val isButtonLike = node.isClickable ||
+            className.contains("Button", ignoreCase = true) ||
+            className.contains("Tab", ignoreCase = true)
+
+        if (isButtonLike) {
+            val text = node.text?.toString()?.lowercase(Locale.ROOT)?.trim().orEmpty()
+            val desc = node.contentDescription?.toString()?.lowercase(Locale.ROOT)?.trim().orEmpty()
+            val matched = if (exactOnly) {
+                (text.isNotEmpty() && text == query) || (desc.isNotEmpty() && desc == query)
+            } else {
+                (text.isNotEmpty() && text.contains(query)) || (desc.isNotEmpty() && desc.contains(query))
+            }
+            if (matched) return node
+        }
+
+        for (i in 0 until node.childCount) {
+            val child = scope.track(node.getChild(i)) ?: continue
+            val found = findBestButtonNode(child, scope, query, exactOnly, depth + 1)
+            if (found != null) return found
+        }
+        return null
     }
 
     fun clickByViewId(viewId: String): Boolean {
@@ -707,37 +819,139 @@ class OmniAccessibilityService : AccessibilityService() {
         }
     }
 
-    // --- 8. Oppo-Style Screen Reader Out Loud ---
-    fun readScreenSummaryOutLoud(): String {
+    // --- 8. Structured Cross-App Text Extraction & Voice UI Action Dispatcher ---
+    /**
+     * Extracts visible text and clickable button labels from the active foreground app window
+     * for voice-controlled automation and screen reading. Recycles 100% of nodes deterministically.
+     */
+    fun extractVisibleText(maxEntries: Int = 40): ExtractedScreenText {
         return AccessibilityNodeScope().use { scope ->
-            val root = resolveTargetRootNode(scope) ?: return@use "Abhi screen par kuch nahi dikh raha."
-            val visibleTexts = linkedSetOf<String>()
-            collectReadableTexts(root, scope, visibleTexts, depth = 0)
-            if (visibleTexts.isEmpty()) {
-                "Screen par koi readable text nahi mila."
-            } else {
-                "Screen par dikh raha hai: " + visibleTexts.take(8).joinToString(", ")
+            val root = resolveTargetRootNode(scope)
+                ?: return@use ExtractedScreenText(
+                    packageName = "unknown",
+                    entries = emptyList(),
+                    clickableLabels = emptyList(),
+                    fullText = ""
+                )
+
+            val pkg = root.packageName?.toString()?.ifBlank { "unknown" } ?: "unknown"
+            val rawTexts = mutableListOf<String>()
+            val rawClickable = mutableListOf<String>()
+            collectVisibleTextsAndButtons(
+                node = root,
+                scope = scope,
+                outTexts = rawTexts,
+                outClickable = rawClickable,
+                maxLimit = maxEntries * 2,
+                depth = 0
+            )
+
+            val entries = VoiceUiCommandParser.normalizeExtractedTexts(rawTexts, maxEntries = maxEntries)
+            val clickableLabels = VoiceUiCommandParser.normalizeExtractedTexts(rawClickable, maxEntries = 24)
+            ExtractedScreenText(
+                packageName = pkg,
+                entries = entries,
+                clickableLabels = clickableLabels,
+                fullText = entries.joinToString("\n")
+            )
+        }
+    }
+
+    fun readScreenSummaryOutLoud(): String {
+        val extracted = extractVisibleText(maxEntries = 16)
+        return if (extracted.packageName == "unknown" && extracted.isEmpty) {
+            "Abhi screen par kuch nahi dikh raha."
+        } else {
+            extracted.toSpokenSummary(maxItems = 8)
+        }
+    }
+
+    /**
+     * Executes a parsed [VoiceUiAction] (click button, scroll, extract text, type, navigate)
+     * and returns a structured [UiInteractionResult] for spoken feedback or agent workflows.
+     */
+    fun executeVoiceUiAction(action: VoiceUiAction): UiInteractionResult {
+        return when (action) {
+            is VoiceUiAction.ClickButton -> {
+                val ok = clickButton(action.label)
+                UiInteractionResult(
+                    success = ok,
+                    message = if (ok) "${action.label} par click kar diya." else "${action.label} screen par nahi mila."
+                )
+            }
+            is VoiceUiAction.ClickByViewId -> {
+                val ok = clickByViewId(action.viewId)
+                UiInteractionResult(
+                    success = ok,
+                    message = if (ok) "Button par click kar diya." else "Target button screen par nahi mila."
+                )
+            }
+            is VoiceUiAction.Scroll -> {
+                val ok = scroll(action.direction)
+                val msg = when (action.direction) {
+                    ScrollDirection.DOWN -> if (ok) "Neeche scroll kar diya." else "Scroll nahi ho paya."
+                    ScrollDirection.UP -> if (ok) "Upar scroll kar diya." else "Scroll nahi ho paya."
+                    ScrollDirection.LEFT -> if (ok) "Left swipe kar diya." else "Swipe nahi ho paya."
+                    ScrollDirection.RIGHT -> if (ok) "Right swipe kar diya." else "Swipe nahi ho paya."
+                }
+                UiInteractionResult(success = ok, message = msg)
+            }
+            is VoiceUiAction.ExtractText -> {
+                val extracted = extractVisibleText(maxEntries = action.maxEntries)
+                UiInteractionResult(
+                    success = !extracted.isEmpty,
+                    message = extracted.toSpokenSummary(maxItems = 8),
+                    extractedText = extracted
+                )
+            }
+            is VoiceUiAction.TypeText -> {
+                val ok = typeInFocusedOrHint(textToType = action.text, pressEnterAfter = action.pressEnter)
+                UiInteractionResult(
+                    success = ok,
+                    message = if (ok) "Type kar diya: ${action.text}" else "Screen par koi typing box nahi mila."
+                )
+            }
+            VoiceUiAction.GoBack -> {
+                val ok = goBack()
+                UiInteractionResult(ok, if (ok) "Back kar diya." else "Back nahi ho paya.")
+            }
+            VoiceUiAction.GoHome -> {
+                val ok = goHome()
+                UiInteractionResult(ok, if (ok) "Home screen par aa gaya." else "Home nahi khul paya.")
+            }
+            VoiceUiAction.OpenRecents -> {
+                val ok = openRecents()
+                UiInteractionResult(ok, if (ok) "Recent apps khol diye." else "Recent apps nahi khul paye.")
+            }
+            VoiceUiAction.OpenNotifications -> {
+                val ok = openNotifications()
+                UiInteractionResult(ok, if (ok) "Notifications panel khol diya." else "Notifications nahi khul paye.")
             }
         }
     }
 
-    private fun collectReadableTexts(
+    private fun collectVisibleTextsAndButtons(
         node: AccessibilityNodeInfo,
         scope: AccessibilityNodeScope,
-        out: MutableSet<String>,
+        outTexts: MutableList<String>,
+        outClickable: MutableList<String>,
+        maxLimit: Int,
         depth: Int
     ) {
-        if (depth > MAX_TREE_DEPTH || out.size >= 12 || !node.isVisibleToUser) return
-        val label = node.text?.toString()?.trim()
-            ?.takeIf { it.length > 1 }
-            ?: node.contentDescription?.toString()?.trim()?.takeIf { it.length > 1 }
-        if (label != null) {
-            out.add(label.take(60))
+        if (depth > MAX_TREE_DEPTH || outTexts.size >= maxLimit || !node.isVisibleToUser) return
+        val text = node.text?.toString()?.trim().orEmpty()
+        val desc = node.contentDescription?.toString()?.trim().orEmpty()
+        val label = text.ifBlank { desc }
+        if (label.length > 1) {
+            outTexts.add(label)
+            if (node.isClickable) {
+                outClickable.add(label)
+            }
         }
         for (i in 0 until node.childCount) {
-            if (out.size >= 12) return
+            if (outTexts.size >= maxLimit) return
             val child = scope.track(node.getChild(i)) ?: continue
-            collectReadableTexts(child, scope, out, depth + 1)
+            collectVisibleTextsAndButtons(child, scope, outTexts, outClickable, maxLimit, depth + 1)
         }
     }
 

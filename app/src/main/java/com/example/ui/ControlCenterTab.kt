@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.Hearing
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.LightMode
@@ -81,15 +82,18 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.actions.PdfReadingState
 import com.example.brain.LocalModelState
+import com.example.brain.MemoryManagerState
 import com.example.brain.PlannedTaskStatus
 import com.example.brain.QueueExecutionState
 import com.example.brain.VoiceSessionUiState
 import com.example.music.MediaControlAction
 import com.example.music.MusicPlaybackState
-import com.example.setup.DownloadCenterState
+import com.example.setup.LocalModelTier
 import com.example.ui.theme.AppThemeMode
 import com.example.ui.theme.LocalOmniColors
 import com.example.util.PermissionHealthSnapshot
+import com.omnivoice.agent.service.WakeWordUiState
+import com.omnivoice.agent.setup.DownloadCenterState
 
 @Composable
 fun ControlCenterTab(
@@ -99,16 +103,24 @@ fun ControlCenterTab(
     musicPlaybackState: MusicPlaybackState,
     downloadState: DownloadCenterState,
     localModelState: LocalModelState,
+    memoryState: MemoryManagerState,
     pdfReadingState: PdfReadingState,
     isFloatingOrbActive: Boolean,
+    wakeWordState: WakeWordUiState,
     themeMode: AppThemeMode,
     onCycleThemeMode: () -> Unit,
     onLaunchVoiceOverlay: () -> Unit,
+    onToggleWakeWord: () -> Unit,
     onToggleFloatingOrb: () -> Unit,
     onStopAutonomousTask: () -> Unit,
     onMusicControl: (MediaControlAction) -> Unit,
     onDownloadSpeechPack: () -> Unit,
+    onCancelSpeechDownload: () -> Unit,
+    onOpenGoogleOfflineSpeechPack: () -> Unit,
     onDownloadLocalModel: () -> Unit,
+    onDownscaleLocalModel: (LocalModelTier) -> Unit,
+    onDismissMemoryAlert: () -> Unit,
+    onCancelLocalModelDownload: () -> Unit,
     onImportLocalModel: () -> Unit,
     onUnloadLocalModel: () -> Unit,
     onPickPdfToRead: () -> Unit,
@@ -147,6 +159,18 @@ fun ControlCenterTab(
         contentPadding = PaddingValues(start = 16.dp, top = 14.dp, end = 16.dp, bottom = 92.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        // 0. Critical Low-RAM OOM Protection / Model Downscale Alert Banner
+        if (memoryState.downscaleNoticeMessage.isNotBlank()) {
+            item {
+                LowRamGuardBannerCard(
+                    state = memoryState,
+                    onDownscale = onDownscaleLocalModel,
+                    onFreeRam = onUnloadLocalModel,
+                    onDismiss = onDismissMemoryAlert
+                )
+            }
+        }
+
         // 1. Live Multi-Task Queue & External ReAct Banner (with instant STOP TASK button)
         if (queueState.isRunning || queueState.pendingGate != null) {
             item {
@@ -187,9 +211,11 @@ fun ControlCenterTab(
             HeroStatusCard(
                 health = health,
                 isFloatingOrbActive = isFloatingOrbActive,
+                wakeWordState = wakeWordState,
                 themeMode = themeMode,
                 onCycleThemeMode = onCycleThemeMode,
                 onLaunchVoiceOverlay = onLaunchVoiceOverlay,
+                onToggleWakeWord = onToggleWakeWord,
                 onToggleFloatingOrb = onToggleFloatingOrb
             )
         }
@@ -200,7 +226,10 @@ fun ControlCenterTab(
                 downloadState = downloadState,
                 localModelState = localModelState,
                 onDownloadSpeechPack = onDownloadSpeechPack,
+                onCancelSpeechDownload = onCancelSpeechDownload,
+                onOpenGoogleOfflineSpeechPack = onOpenGoogleOfflineSpeechPack,
                 onDownloadLocalModel = onDownloadLocalModel,
+                onCancelLocalModelDownload = onCancelLocalModelDownload,
                 onImportLocalModel = onImportLocalModel,
                 onUnloadLocalModel = onUnloadLocalModel,
                 onPickPdfToRead = onPickPdfToRead
@@ -345,6 +374,78 @@ fun ControlCenterTab(
                 testTag = "perm_battery_button",
                 onClick = onOpenBatteryOptimization
             )
+        }
+    }
+}
+
+@Composable
+private fun LowRamGuardBannerCard(
+    state: MemoryManagerState,
+    onDownscale: (LocalModelTier) -> Unit,
+    onFreeRam: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val tier = state.suggestedDownscaleTier
+    Card(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+        border = BorderStroke(1.5.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.65f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("low_ram_guard_banner")
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Outlined.WarningAmber,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "Low RAM Guard (${state.lastSnapshot.availableRamMb} MB free)",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onErrorContainer
+                )
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = state.downscaleNoticeMessage,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onErrorContainer
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("dismiss_low_ram_banner_button")
+                ) {
+                    Text("Dismiss")
+                }
+                Button(
+                    onClick = {
+                        if (tier != null) onDownscale(tier) else onFreeRam()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    ),
+                    modifier = Modifier
+                        .weight(1.4f)
+                        .heightIn(min = 48.dp)
+                        .testTag("downscale_or_cleanup_ram_button")
+                ) {
+                    Text(
+                        text = if (tier != null) "Switch to ${tier.sizeLabel}" else "Free RAM Now",
+                        maxLines = 1
+                    )
+                }
+            }
         }
     }
 }
@@ -556,9 +657,11 @@ private fun TaskQueueBannerCard(
 private fun HeroStatusCard(
     health: PermissionHealthSnapshot,
     isFloatingOrbActive: Boolean,
+    wakeWordState: WakeWordUiState,
     themeMode: AppThemeMode,
     onCycleThemeMode: () -> Unit,
     onLaunchVoiceOverlay: () -> Unit,
+    onToggleWakeWord: () -> Unit,
     onToggleFloatingOrb: () -> Unit
 ) {
     val omniColors = LocalOmniColors.current
@@ -710,6 +813,42 @@ private fun HeroStatusCard(
             Spacer(modifier = Modifier.height(10.dp))
 
             FilledTonalButton(
+                onClick = onToggleWakeWord,
+                shape = RoundedCornerShape(16.dp),
+                contentPadding = PaddingValues(vertical = 14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 52.dp)
+                    .testTag("toggle_wake_word_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Hearing,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = if (wakeWordState.isRunning) {
+                        stringResource(R.string.wake_word_stop)
+                    } else {
+                        stringResource(R.string.wake_word_start)
+                    },
+                    style = MaterialTheme.typography.labelLarge
+                )
+            }
+
+            if (wakeWordState.statusText.isNotBlank()) {
+                Text(
+                    text = wakeWordState.statusText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (wakeWordState.isRunning) omniColors.readyAccent else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 6.dp)
+                )
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            OutlinedButton(
                 onClick = onToggleFloatingOrb,
                 shape = RoundedCornerShape(16.dp),
                 contentPadding = PaddingValues(vertical = 14.dp),

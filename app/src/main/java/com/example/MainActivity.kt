@@ -55,16 +55,21 @@ import com.example.ui.RoutinesAndSettingsTab
 import com.example.ui.VoiceOverlayActivity
 import com.example.ui.theme.AppThemeMode
 import com.example.ui.theme.OmniVoiceTheme
+import com.example.setup.HardwareProfiler
 import com.example.util.PermissionHealth
+import com.omnivoice.agent.service.WakeWordService
 
 class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // If invoked directly via android.intent.action.ASSIST, open the translucent Voice Overlay
-        if (intent?.action == Intent.ACTION_ASSIST) {
-            launchVoiceOverlay(autoListen = true)
+        // Detect device RAM + CPU cores on startup to lock in a stable local LLM quantization config
+        HardwareProfiler.initializeOnStartup(applicationContext)
+
+        // Handle both android.intent.action.ASSIST and android.intent.action.VOICE_COMMAND
+        if (isVoiceAssistLaunchIntent(intent)) {
+            launchVoiceOverlay(autoListen = true, preferGoogleOfflineStt = true)
             finish()
             return
         }
@@ -77,16 +82,31 @@ class MainActivity : ComponentActivity() {
             OmniVoiceTheme(themeMode = AppThemeMode.fromKey(prefs.themeMode)) {
                 OmniVoiceAppShell(
                     viewModel = viewModel,
-                    onLaunchVoiceOverlay = { launchVoiceOverlay(autoListen = true) },
+                    onLaunchVoiceOverlay = { launchVoiceOverlay(autoListen = true, preferGoogleOfflineStt = true) },
                     onRequestDefaultAssistant = { launchDefaultAssistantSetup() }
                 )
             }
         }
     }
 
-    private fun launchVoiceOverlay(autoListen: Boolean) {
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (isVoiceAssistLaunchIntent(intent)) {
+            launchVoiceOverlay(autoListen = true, preferGoogleOfflineStt = true)
+        }
+    }
+
+    private fun isVoiceAssistLaunchIntent(intent: Intent?): Boolean {
+        val action = intent?.action ?: return false
+        return action == Intent.ACTION_ASSIST || action == Intent.ACTION_VOICE_COMMAND
+    }
+
+    private fun launchVoiceOverlay(autoListen: Boolean, preferGoogleOfflineStt: Boolean = true) {
+        WakeWordService.pauseForCommand(this)
         val overlayIntent = Intent(this, VoiceOverlayActivity::class.java).apply {
             putExtra(VoiceOverlayActivity.EXTRA_AUTO_LISTEN, autoListen)
+            putExtra(VoiceOverlayActivity.EXTRA_USE_GOOGLE_OFFLINE_STT, preferGoogleOfflineStt)
         }
         startActivity(overlayIntent)
     }
@@ -123,8 +143,10 @@ private fun OmniVoiceAppShell(
     val musicPlaybackState by viewModel.musicPlaybackState.collectAsStateWithLifecycle()
     val downloadState by viewModel.downloadState.collectAsStateWithLifecycle()
     val localModelState by viewModel.localModelState.collectAsStateWithLifecycle()
+    val memoryState by viewModel.memoryState.collectAsStateWithLifecycle()
     val pdfReadingState by viewModel.pdfReadingState.collectAsStateWithLifecycle()
     val isFloatingOrbActive by viewModel.isFloatingOrbActive.collectAsStateWithLifecycle()
+    val wakeWordState by viewModel.wakeWordState.collectAsStateWithLifecycle()
     val themeMode = AppThemeMode.fromKey(prefs.themeMode)
     val context = androidx.compose.ui.platform.LocalContext.current
 
@@ -252,8 +274,10 @@ private fun OmniVoiceAppShell(
                             musicPlaybackState = musicPlaybackState,
                             downloadState = downloadState,
                             localModelState = localModelState,
+                            memoryState = memoryState,
                             pdfReadingState = pdfReadingState,
                             isFloatingOrbActive = isFloatingOrbActive,
+                            wakeWordState = wakeWordState,
                             themeMode = themeMode,
                             onCycleThemeMode = {
                                 val next = when (themeMode) {
@@ -264,6 +288,13 @@ private fun OmniVoiceAppShell(
                                 viewModel.updateThemeMode(next)
                             },
                             onLaunchVoiceOverlay = onLaunchVoiceOverlay,
+                            onToggleWakeWord = {
+                                if (!health.hasMic) {
+                                    micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                } else {
+                                    viewModel.toggleWakeWordService()
+                                }
+                            },
                             onToggleFloatingOrb = {
                                 val toggled = viewModel.toggleFloatingOrb()
                                 if (!toggled) {
@@ -273,7 +304,12 @@ private fun OmniVoiceAppShell(
                             onStopAutonomousTask = { viewModel.stopAutonomousTask() },
                             onMusicControl = { viewModel.sendMusicControl(it) },
                             onDownloadSpeechPack = { viewModel.startSpeechPackDownload() },
+                            onCancelSpeechDownload = { viewModel.cancelSpeechPackDownload() },
+                            onOpenGoogleOfflineSpeechPack = { PermissionHealth.openGoogleOfflineSpeechSettings(context) },
                             onDownloadLocalModel = { viewModel.startLocalModelDownload() },
+                            onDownscaleLocalModel = { viewModel.downscaleLocalModel(it) },
+                            onDismissMemoryAlert = { viewModel.dismissMemoryAlert() },
+                            onCancelLocalModelDownload = { viewModel.cancelLocalModelDownload() },
                             onImportLocalModel = { modelImportLauncher.launch(arrayOf("*/*")) },
                             onUnloadLocalModel = { viewModel.unloadLocalModel() },
                             onPickPdfToRead = { pdfPickerLauncher.launch(arrayOf("application/pdf")) },

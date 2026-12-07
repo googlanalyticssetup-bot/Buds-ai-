@@ -16,6 +16,10 @@ import android.os.VibratorManager
  */
 object HapticFeedback {
 
+    fun buzzWakeWord(context: Context) {
+        vibrateOneShot(context, durationMs = 50L, amplitude = 190)
+    }
+
     fun buzzListening(context: Context, playEarcon: Boolean = true) {
         vibrateOneShot(context, durationMs = 45L, amplitude = 170)
         if (playEarcon) {

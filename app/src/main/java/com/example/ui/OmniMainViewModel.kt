@@ -10,6 +10,8 @@ import com.example.brain.ActivityLogStore
 import com.example.brain.CommandTrace
 import com.example.brain.LocalBrainEngine
 import com.example.brain.LocalModelState
+import com.example.brain.MemoryManager
+import com.example.brain.MemoryManagerState
 import com.example.brain.OmniCommandCoordinator
 import com.example.brain.QueueExecutionState
 import com.example.brain.TaskQueueRunner
@@ -23,12 +25,15 @@ import com.example.routines.UserPreferencesRepository
 import com.example.routines.UserPrefsState
 import com.example.service.FloatingAssistantOverlayService
 import com.example.service.OmniAccessibilityService
-import com.example.setup.DownloadCenter
-import com.example.setup.DownloadCenterState
+import com.example.setup.LocalModelTier
 import com.example.speech.SpeechManager
 import com.example.ui.theme.AppThemeMode
 import com.example.util.PermissionHealth
 import com.example.util.PermissionHealthSnapshot
+import com.omnivoice.agent.service.WakeWordService
+import com.omnivoice.agent.service.WakeWordUiState
+import com.omnivoice.agent.setup.DownloadCenter
+import com.omnivoice.agent.setup.DownloadCenterState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -62,11 +67,14 @@ class OmniMainViewModel(application: Application) : AndroidViewModel(application
 
     val activityLogs: StateFlow<List<CommandTrace>> = ActivityLogStore.entries
     val isFloatingOrbActive: StateFlow<Boolean> = FloatingAssistantOverlayService.isRunning
+    val wakeWordState: StateFlow<WakeWordUiState> = WakeWordService.state
     val queueState: StateFlow<QueueExecutionState> = TaskQueueRunner.queueState
     val musicPlaybackState: StateFlow<MusicPlaybackState> = OmniMusicPlaybackService.playbackState
+    private val memoryManager = MemoryManager.getInstance(appContext)
     val downloadState: StateFlow<DownloadCenterState> = DownloadCenter.state
     val localModelState: StateFlow<LocalModelState> = LocalBrainEngine.modelState
     val pdfReadingState: StateFlow<PdfReadingState> = BlindFileAssistant.readingState
+    val memoryState: StateFlow<MemoryManagerState> = memoryManager.state
 
     private var speechManager: SpeechManager? = null
 
@@ -83,6 +91,7 @@ class OmniMainViewModel(application: Application) : AndroidViewModel(application
     val sessionState: StateFlow<VoiceSessionUiState> = coordinator.uiState
 
     init {
+        memoryManager.startMonitoring()
         refreshSystemSetup()
     }
 
@@ -115,7 +124,11 @@ class OmniMainViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun refreshSystemSetup() {
-        DownloadCenter.refresh(appContext)
+        DownloadCenter.registerCompletionReceiver(appContext)
+        DownloadCenter.refresh(appContext) { spokenMilestone ->
+            LocalBrainEngine.refreshModelAvailability(appContext)
+            speakOutput(spokenMilestone)
+        }
         LocalBrainEngine.refreshModelAvailability(appContext)
     }
 
@@ -125,10 +138,22 @@ class OmniMainViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun cancelSpeechPackDownload() {
+        DownloadCenter.cancelSpeechPackDownload(appContext) { spoken ->
+            speakOutput(spoken)
+        }
+    }
+
     fun startLocalModelDownload() {
         DownloadCenter.startLocalModelDownload(appContext) { spokenMilestone ->
             LocalBrainEngine.refreshModelAvailability(appContext)
             speakOutput(spokenMilestone)
+        }
+    }
+
+    fun cancelLocalModelDownload() {
+        DownloadCenter.cancelLocalModelDownload(appContext) { spoken ->
+            speakOutput(spoken)
         }
     }
 
@@ -141,7 +166,21 @@ class OmniMainViewModel(application: Application) : AndroidViewModel(application
 
     fun unloadLocalModel() {
         LocalBrainEngine.trimMemory()
+        memoryManager.clearDownscaleNotice()
         speakOutput("Local AI model unload kar diya, RAM free ho gayi.")
+    }
+
+    fun downscaleLocalModel(tier: LocalModelTier) {
+        LocalBrainEngine.trimMemory()
+        memoryManager.clearDownscaleNotice()
+        DownloadCenter.startLocalModelDownload(appContext, tier = tier) { spokenMilestone ->
+            LocalBrainEngine.refreshModelAvailability(appContext)
+            speakOutput(spokenMilestone)
+        }
+    }
+
+    fun dismissMemoryAlert() {
+        memoryManager.clearDownscaleNotice()
     }
 
     fun pickAndReadPdf(uri: Uri) {
@@ -286,11 +325,29 @@ class OmniMainViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun toggleWakeWordService(): Boolean {
+        return if (WakeWordService.state.value.isRunning) {
+            WakeWordService.stop(appContext)
+            speakOutput("Always-on OK wake-word band kar diya.")
+            true
+        } else {
+            val started = WakeWordService.start(appContext)
+            if (started) {
+                speakOutput("OK wake-word chalu ho gaya. Kabhi bhi OK boliye.")
+            } else {
+                speakOutput(WakeWordService.state.value.statusText)
+            }
+            started
+        }
+    }
+
     fun clearActivityLog() {
         ActivityLogStore.clear()
     }
 
     override fun onCleared() {
+        memoryManager.stopMonitoring()
+        DownloadCenter.unregisterCompletionReceiver(appContext)
         speechManager?.release()
         speechManager = null
         super.onCleared()
