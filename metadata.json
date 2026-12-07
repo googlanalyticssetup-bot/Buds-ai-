@@ -1,0 +1,6 @@
+{
+  "name": "OmniVoice Agent",
+  "description": "Low-RAM Android Voice Assistant combining offline Bixby/Siri system controls, Accessibility screen automation, Safety Gate confirmations, and built-in Gemini AI planning.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,715 @@
+package com.example.ui
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.Bolt
+import androidx.compose.material.icons.outlined.BrightnessAuto
+import androidx.compose.material.icons.outlined.Language
+import androidx.compose.material.icons.outlined.TravelExplore
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
+import com.example.R
+import com.example.actions.ExecutionTier
+import com.example.brain.AutonomousLoopManager
+import com.example.brain.GeminiTtsSynthesizer
+import com.example.brain.OmniCommandCoordinator
+import com.example.brain.PendingSafetyAction
+import com.example.brain.StepProgressState
+import com.example.brain.VoiceSessionUiState
+import com.example.brain.configureAppCheck
+import com.example.routines.UserPreferencesRepository
+import com.example.routines.UserPrefsState
+import com.example.speech.SpeechManager
+import com.example.ui.theme.AppThemeMode
+import com.example.ui.theme.LocalOmniColors
+import com.example.ui.theme.OmniVoiceTheme
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
+
+/**
+ * Translucent glassmorphic on-demand Voice Overlay Activity.
+ * Uses Android 12+ native window backdrop blur (gracefully degrading to frosted Material 3 gradients
+ * on Android 10-11), adapts automatically to Light/Dark themes, and lets users watch live execution
+ * over the underlying app with swipe-down-to-dismiss ergonomics.
+ */
+class VoiceOverlayActivity : ComponentActivity() {
+
+    companion object {
+        const val EXTRA_AUTO_LISTEN = "extra_auto_listen"
+        const val EXTRA_RESUME_SAFETY_GATE = "extra_resume_safety_gate"
+    }
+
+    private var speechManager: SpeechManager? = null
+    private lateinit var coordinator: OmniCommandCoordinator
+    private lateinit var prefsRepository: UserPreferencesRepository
+    private val geminiTts = GeminiTtsSynthesizer()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        // Configure App Check immediately if launched cold via Assist gesture or Floating Orb
+        configureAppCheck(this, intent)
+        enableEdgeToEdge()
+        applyGlassBackdropBlurIfSupported()
+
+        prefsRepository = UserPreferencesRepository(this)
+
+        coordinator = OmniCommandCoordinator(
+            context = this,
+            scope = lifecycleScope,
+            onSpeak = { text, useGeminiTts, onDone ->
+                if (useGeminiTts) {
+                    lifecycleScope.launch {
+                        val played = geminiTts.speakIfAvailable(text)
+                        if (played) {
+                            onDone?.invoke()
+                        } else {
+                            speechManager?.speak(text, onDone) ?: onDone?.invoke()
+                        }
+                    }
+                } else {
+                    speechManager?.speak(text, onDone) ?: onDone?.invoke()
+                }
+            },
+            onReopenMic = {
+                val lang = coordinator.uiState.value.languageCode
+                speechManager?.startListening(lang)
+            },
+            onDismissOverlay = {
+                // NO-BREAK RULE: release mic & TTS immediately so music audio focus is never interrupted
+                speechManager?.stopListening()
+                speechManager?.stopSpeaking()
+                finish()
+            }
+        )
+
+        val autoListen = intent?.getBooleanExtra(EXTRA_AUTO_LISTEN, true) ?: true
+
+        setContent {
+            val prefs by prefsRepository.userPrefsFlow.collectAsStateWithLifecycle(initialValue = UserPrefsState())
+            val themeMode = AppThemeMode.fromKey(prefs.themeMode)
+            val coroutineScope = rememberCoroutineScope()
+
+            OmniVoiceTheme(themeMode = themeMode) {
+                val baseUiState by coordinator.uiState.collectAsStateWithLifecycle()
+                val autonomousState by AutonomousLoopManager.taskState.collectAsStateWithLifecycle()
+                val uiState = remember(baseUiState, autonomousState) {
+                    val gate = autonomousState.pendingGate
+                    when {
+                        gate != null -> baseUiState.copy(
+                            activeTier = ExecutionTier.SAFETY_GATE,
+                            transcript = gate.userGoal,
+                            statusResponse = gate.prompt,
+                            pendingSafetyAction = PendingSafetyAction(
+                                title = gate.reason.ifBlank { gate.userGoal },
+                                prompt = gate.prompt,
+                                actionCategory = "AUTONOMOUS_GATE",
+                                managesOwnCompletion = true,
+                                onConfirm = { "" }
+                            )
+                        )
+                        autonomousState.isRunning -> baseUiState.copy(
+                            isProcessing = true,
+                            activeTier = ExecutionTier.AI_PLANNER,
+                            statusResponse = autonomousState.statusMessage,
+                            stepProgress = StepProgressState(
+                                current = autonomousState.currentStep,
+                                total = autonomousState.maxSteps,
+                                description = autonomousState.statusMessage
+                            )
+                        )
+                        else -> baseUiState
+                    }
+                }
+                var hasMicPermission by remember {
+                    mutableStateOf(
+                        ContextCompat.checkSelfPermission(
+                            this@VoiceOverlayActivity,
+                            Manifest.permission.RECORD_AUDIO
+                        ) == PackageManager.PERMISSION_GRANTED
+                    )
+                }
+
+                val micPermissionLauncher = rememberLauncherForActivityResult(
+                    ActivityResultContracts.RequestPermission()
+                ) { granted ->
+                    hasMicPermission = granted
+                    if (granted) {
+                        speechManager?.startListening(uiState.languageCode)
+                    } else {
+                        coordinator.updateSpeechError("Microphone permission is required for voice commands.")
+                    }
+                }
+
+                LaunchedEffect(prefs.defaultLanguage) {
+                    coordinator.setLanguage(prefs.defaultLanguage)
+                    speechManager?.setLanguage(prefs.defaultLanguage)
+                }
+
+                DisposableEffect(Unit) {
+                    val mgr = SpeechManager(
+                        context = this@VoiceOverlayActivity,
+                        onPartialResult = { coordinator.updatePartialTranscript(it) },
+                        onFinalResult = { coordinator.handleCommand(it, autoDismissOnUiAutomation = true) },
+                        onListeningStateChanged = { coordinator.updateListening(it) },
+                        onRmsChanged = { coordinator.updateRms(it) },
+                        onError = { coordinator.updateSpeechError(it) }
+                    )
+                    speechManager = mgr
+
+                    if (autoListen) {
+                        if (hasMicPermission) {
+                            mgr.startListening(coordinator.uiState.value.languageCode)
+                        } else {
+                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    }
+
+                    onDispose {
+                        mgr.release()
+                        speechManager = null
+                    }
+                }
+
+                GlassmorphicVoiceOverlay(
+                    state = uiState,
+                    themeMode = themeMode,
+                    onCycleTheme = {
+                        val nextMode = when (themeMode) {
+                            AppThemeMode.SYSTEM -> AppThemeMode.LIGHT
+                            AppThemeMode.LIGHT -> AppThemeMode.DARK
+                            AppThemeMode.DARK -> AppThemeMode.SYSTEM
+                        }
+                        coroutineScope.launch {
+                            prefsRepository.updateThemeMode(nextMode.storageKey)
+                        }
+                    },
+                    onToggleLanguage = {
+                        val nextLang = if (uiState.languageCode == "en-IN") "hi-IN" else "en-IN"
+                        coordinator.setLanguage(nextLang)
+                        speechManager?.setLanguage(nextLang)
+                        if (hasMicPermission) {
+                            speechManager?.startListening(nextLang)
+                        }
+                    },
+                    onMicClick = {
+                        when {
+                            uiState.isProcessing -> coordinator.cancelActiveTask()
+                            uiState.isListening -> speechManager?.stopListening()
+                            !hasMicPermission -> micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            else -> speechManager?.startListening(uiState.languageCode)
+                        }
+                    },
+                    onQuickCommand = { cmd ->
+                        speechManager?.stopListening()
+                        coordinator.handleCommand(cmd, autoDismissOnUiAutomation = false)
+                    },
+                    onConfirmSafety = {
+                        speechManager?.stopListening()
+                        coordinator.confirmPendingSafetyAction()
+                    },
+                    onCancelSafety = {
+                        speechManager?.stopListening()
+                        coordinator.cancelPendingSafetyAction()
+                    },
+                    onDismiss = { finish() }
+                )
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_RESUME_SAFETY_GATE, false) ||
+            intent.getBooleanExtra(EXTRA_AUTO_LISTEN, false)
+        ) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                speechManager?.startListening(coordinator.uiState.value.languageCode)
+            }
+        }
+    }
+
+    private fun applyGlassBackdropBlurIfSupported() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching {
+                window.addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
+                window.attributes = window.attributes.apply {
+                    blurBehindRadius = 28
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GlassmorphicVoiceOverlay(
+    state: VoiceSessionUiState,
+    themeMode: AppThemeMode,
+    onCycleTheme: () -> Unit,
+    onToggleLanguage: () -> Unit,
+    onMicClick: () -> Unit,
+    onQuickCommand: (String) -> Unit,
+    onConfirmSafety: () -> Unit,
+    onCancelSafety: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val omniColors = LocalOmniColors.current
+    val quickSamples = remember {
+        listOf(
+            "Battery kitni hai",
+            "Torch on karo",
+            "Study mode",
+            "Aaj ka mausam kaisa hai"
+        )
+    }
+
+    var sheetVisible by remember { mutableStateOf(false) }
+    var dragOffsetY by remember { mutableFloatStateOf(0f) }
+    val animatedOffsetY by animateFloatAsState(
+        targetValue = dragOffsetY,
+        animationSpec = spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessMedium),
+        label = "sheetDragOffset"
+    )
+
+    LaunchedEffect(Unit) {
+        sheetVisible = true
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(omniColors.glassScrim)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onDismiss
+            ),
+        contentAlignment = Alignment.BottomCenter
+    ) {
+        AnimatedVisibility(
+            visible = sheetVisible,
+            enter = slideInVertically(
+                initialOffsetY = { it / 2 },
+                animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow)
+            ) + fadeIn(),
+            exit = slideOutVertically(targetOffsetY = { it / 2 }) + fadeOut()
+        ) {
+            GlassmorphicContainer(
+                shape = RoundedCornerShape(30.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 560.dp)
+                    .navigationBarsPadding()
+                    .padding(horizontal = 14.dp, vertical = 14.dp)
+                    .offset { IntOffset(0, animatedOffsetY.roundToInt().coerceAtLeast(0)) }
+                    .draggable(
+                        orientation = Orientation.Vertical,
+                        state = rememberDraggableState { delta ->
+                            dragOffsetY = (dragOffsetY + delta).coerceAtLeast(0f)
+                        },
+                        onDragStopped = {
+                            if (dragOffsetY > 150f) {
+                                onDismiss()
+                            } else {
+                                dragOffsetY = 0f
+                            }
+                        }
+                    )
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {}
+                    )
+                    .testTag("glassmorphic_voice_overlay_sheet")
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 14.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    GlassDragHandle()
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    // Header Row: Tier Pill + Theme Mode Toggle + Language Switch + Dismiss
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TierBadgePill(tier = state.activeTier, isListening = state.isListening)
+
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = onCycleTheme,
+                                modifier = Modifier.testTag("overlay_theme_toggle")
+                            ) {
+                                val themeIcon = when (themeMode) {
+                                    AppThemeMode.SYSTEM -> Icons.Outlined.BrightnessAuto
+                                    AppThemeMode.LIGHT -> Icons.Filled.LightMode
+                                    AppThemeMode.DARK -> Icons.Filled.DarkMode
+                                }
+                                Icon(
+                                    imageVector = themeIcon,
+                                    contentDescription = stringResource(R.string.cd_toggle_theme),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+
+                            FilledTonalButton(
+                                onClick = onToggleLanguage,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier.testTag("overlay_language_toggle")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Language,
+                                    contentDescription = stringResource(R.string.cd_toggle_language),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (state.languageCode == "en-IN") "Hinglish" else "Hindi",
+                                    style = MaterialTheme.typography.labelLarge
+                                )
+                            }
+
+                            Spacer(modifier = Modifier.width(2.dp))
+
+                            IconButton(
+                                onClick = onDismiss,
+                                modifier = Modifier.testTag("overlay_close_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Close,
+                                    contentDescription = stringResource(R.string.cd_close_overlay)
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    // Live Transcript
+                    Text(
+                        text = state.transcript,
+                        style = MaterialTheme.typography.titleLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("overlay_transcript_text"),
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis
+                    )
+
+                    // Assistant Response / Error Frosted Card
+                    if (state.statusResponse.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        val isErr = state.errorMessage != null
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = if (isErr) {
+                                MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.88f)
+                            } else {
+                                omniColors.glassInnerCard
+                            },
+                            border = BorderStroke(
+                                width = 1.dp,
+                                color = if (isErr) {
+                                    MaterialTheme.colorScheme.error.copy(alpha = 0.4f)
+                                } else {
+                                    omniColors.glassBorderHighlight.copy(alpha = 0.55f)
+                                }
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = state.statusResponse,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (isErr) {
+                                    MaterialTheme.colorScheme.onErrorContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                },
+                                modifier = Modifier.padding(12.dp)
+                            )
+                        }
+                    }
+
+                    // StepExecutor Progress Indicator
+                    AnimatedVisibility(
+                        visible = state.isProcessing || state.stepProgress != null,
+                        enter = fadeIn(),
+                        exit = fadeOut()
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 12.dp)
+                        ) {
+                            state.stepProgress?.let { progress ->
+                                Text(
+                                    text = "Step ${progress.current}/${progress.total} · ${progress.description}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                                LinearProgressIndicator(
+                                    progress = { progress.current.toFloat() / progress.total.coerceAtLeast(1) },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            } ?: LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
+                    }
+
+                    // Safety Gate Confirmation Banner
+                    AnimatedVisibility(
+                        visible = state.pendingSafetyAction != null,
+                        enter = slideInVertically { it / 2 } + fadeIn(),
+                        exit = fadeOut()
+                    ) {
+                        state.pendingSafetyAction?.let { pending ->
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = omniColors.safetyContainer.copy(alpha = 0.92f),
+                                border = BorderStroke(1.dp, omniColors.safetyAccent.copy(alpha = 0.55f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 12.dp)
+                            ) {
+                                Column(modifier = Modifier.padding(14.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Shield,
+                                            contentDescription = null,
+                                            tint = omniColors.safetyAccent,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = stringResource(R.string.safety_gate_title),
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = omniColors.safetyAccent
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Text(
+                                        text = pending.prompt,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Spacer(modifier = Modifier.height(10.dp))
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        OutlinedButton(
+                                            onClick = onCancelSafety,
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .testTag("safety_cancel_button")
+                                        ) {
+                                            Text(stringResource(R.string.safety_cancel))
+                                        }
+                                        Button(
+                                            onClick = onConfirmSafety,
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = omniColors.safetyAccent,
+                                                contentColor = Color.White
+                                            ),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .testTag("safety_confirm_button")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Filled.Check,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(stringResource(R.string.safety_confirm))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    // Translucent Quick Voice Sample Chips
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        items(quickSamples) { sample ->
+                            AssistChip(
+                                onClick = { onQuickCommand(sample) },
+                                colors = AssistChipDefaults.assistChipColors(
+                                    containerColor = omniColors.glassInnerCard,
+                                    labelColor = MaterialTheme.colorScheme.onSurface
+                                ),
+                                border = BorderStroke(1.dp, omniColors.glassBorderEdge),
+                                label = {
+                                    Text(
+                                        text = sample,
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    // Audio-reactive Glassmorphic Mic Orb
+                    GlassmorphicMicOrb(
+                        isListening = state.isListening,
+                        isProcessing = state.isProcessing,
+                        rmsDb = state.rmsDb,
+                        onClick = onMicClick
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TierBadgePill(tier: ExecutionTier, isListening: Boolean) {
+    val omniColors = LocalOmniColors.current
+    val (bg, fg, icon) = when {
+        isListening -> Triple(
+            omniColors.readyContainer.copy(alpha = 0.90f),
+            omniColors.readyAccent,
+            Icons.Filled.Mic
+        )
+        tier == ExecutionTier.SAFETY_GATE -> Triple(
+            omniColors.safetyContainer.copy(alpha = 0.90f),
+            omniColors.safetyAccent,
+            Icons.Filled.Shield
+        )
+        tier == ExecutionTier.LIVE_SEARCH -> Triple(
+            MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.88f),
+            MaterialTheme.colorScheme.onSecondaryContainer,
+            Icons.Outlined.TravelExplore
+        )
+        tier == ExecutionTier.AI_PLANNER || tier == ExecutionTier.DEEP_THINK -> Triple(
+            MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.88f),
+            MaterialTheme.colorScheme.onTertiaryContainer,
+            Icons.Outlined.AutoAwesome
+        )
+        else -> Triple(
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.88f),
+            MaterialTheme.colorScheme.onPrimaryContainer,
+            Icons.Outlined.Bolt
+        )
+    }
+
+    Surface(
+        shape = RoundedCornerShape(50),
+        color = bg,
+        border = BorderStroke(1.dp, fg.copy(alpha = 0.25f))
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = fg,
+                modifier = Modifier.size(14.dp)
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = if (isListening) "Listening…" else tier.badgeLabel,
+                style = MaterialTheme.typography.labelMedium,
+                color = fg,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+    }
+}
