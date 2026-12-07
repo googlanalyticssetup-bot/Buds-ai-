@@ -10,17 +10,20 @@ import com.example.routines.RoutineRunner
 import com.example.routines.UserPreferencesRepository
 import com.example.routines.UserPrefsState
 import com.example.service.OmniAccessibilityService
-import com.example.service.ScreenSnapshot
+import com.example.speech.HapticFeedback
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class PendingSafetyAction(
     val title: String,
@@ -50,33 +53,32 @@ data class VoiceSessionUiState(
 )
 
 /**
- * Central Hybrid Intent Orchestrator enforcing strict Tier-1-first routing:
- * 1) Pending Safety Gate Confirmation (supports resuming paused Autonomous Agent workflows)
+ * 100% Offline Hybrid Intent Orchestrator (ZERO Cloud Gemini API calls):
+ * 1) Pending Safety Gate Confirmation (Local or Service-Hosted Queue Gate)
  * 2) Bixby-Style Voice Routines (Offline)
- * 3) SafeCaller (Contacts + Mandatory Safety Gate)
- * 4) Tier 1 Local Fast-Path Router (Torch, Wi-Fi/BT, Volume, Alarm, Battery, Notifications, Fingers, App Launch)
- * 5) Tier 2 Firebase AI Logic:
- *    - Live Google Search Grounding for real-time Q&A
- *    - Step-by-step OmniVoice Autonomous Android Agent loop (Observe -> Decide 1 Action -> Act -> Repeat)
+ * 3) Single-Step SafeCaller (Contacts + Mandatory Safety Gate + Long Haptic Pulse)
+ * 4) Tier 1 Offline Fast-Path Router (<0.2s: Music No-Break, PDF Reader, File Download, Torch, Wi-Fi/BT, Volume, Alarm, Battery, Notifications, Fingers, App Launch)
+ * 5) Tier 2 Local AI Multi-Task Splitter & Sequential Queue Engine (MediaPipe LlmInference + Offline Fallback):
+ *    - When Accessibility Service is active -> hands off to TaskQueueRunner & closes VoiceOverlayActivity
+ *    - When Accessibility Service is off -> executes INTERNAL multi-task steps inline so compound offline commands STILL work!
  */
 class OmniCommandCoordinator(
     context: Context,
     private val scope: CoroutineScope,
-    private val onSpeak: (text: String, useGeminiTts: Boolean, onDone: (() -> Unit)?) -> Unit,
+    private val onSpeak: (text: String, onDone: (() -> Unit)?) -> Unit,
+    private val onStopSpeaking: () -> Unit = {},
     private val onReopenMic: () -> Unit,
     private val onDismissOverlay: () -> Unit = {}
 ) {
-    companion object {
-        const val MAX_AGENT_TURNS = 15
-    }
-
     private val appContext = context.applicationContext
-    private val localRouter = LocalActionRouter(appContext)
+    private val localRouter = LocalActionRouter(
+        context = appContext,
+        speakerCallback = { txt, done -> onSpeak(txt, done) },
+        stopSpeakerCallback = onStopSpeaking
+    )
     private val safeCaller = SafeCaller(appContext)
     private val prefsRepo = UserPreferencesRepository(appContext)
     private val routineRunner = RoutineRunner(appContext)
-    private val aiPlanner = AIPlanner()
-    private val stepExecutor = StepExecutor(appContext)
 
     private val _uiState = MutableStateFlow(VoiceSessionUiState())
     val uiState: StateFlow<VoiceSessionUiState> = _uiState.asStateFlow()
@@ -130,8 +132,8 @@ class OmniCommandCoordinator(
     }
 
     fun confirmPendingSafetyAction() {
-        val autonomousGate = AutonomousLoopManager.taskState.value.pendingGate
-        if (autonomousGate != null && OmniAccessibilityService.instance != null) {
+        val queueGate = TaskQueueRunner.queueState.value.pendingGate
+        if (queueGate != null && OmniAccessibilityService.instance != null) {
             _uiState.update { it.copy(pendingSafetyAction = null, isProcessing = false) }
             OmniAccessibilityService.instance?.confirmAutonomousSafetyGate(onCloseOverlay = onDismissOverlay)
             return
@@ -144,15 +146,15 @@ class OmniCommandCoordinator(
     }
 
     fun cancelPendingSafetyAction() {
-        val autonomousGate = AutonomousLoopManager.taskState.value.pendingGate
-        if (autonomousGate != null && OmniAccessibilityService.instance != null) {
+        val queueGate = TaskQueueRunner.queueState.value.pendingGate
+        if (queueGate != null && OmniAccessibilityService.instance != null) {
             _uiState.update {
                 it.copy(
                     pendingSafetyAction = null,
                     isProcessing = false,
                     stepProgress = null,
                     activeTier = ExecutionTier.IDLE,
-                    statusResponse = "Theek hai, ${autonomousGate.reason.ifBlank { "action" }} cancel kar diya."
+                    statusResponse = "Theek hai, ${queueGate.reason.ifBlank { "action" }} cancel kar diya."
                 )
             }
             OmniAccessibilityService.instance?.cancelAutonomousSafetyGate()
@@ -175,7 +177,7 @@ class OmniCommandCoordinator(
             response = "User cancelled action at Safety Gate.",
             latencyMs = 1L
         )
-        onSpeak("Theek hai, cancel kar diya.", false, null)
+        onSpeak("Theek hai, cancel kar diya.", null)
     }
 
     fun handleCommand(rawCommand: String, autoDismissOnUiAutomation: Boolean = false) {
@@ -185,6 +187,7 @@ class OmniCommandCoordinator(
         activeJob?.cancel()
         activeJob = scope.launch {
             val startTime = System.currentTimeMillis()
+            val prefs = prefsRepo.getCurrentPrefs()
             _uiState.update {
                 it.copy(
                     transcript = cleaned,
@@ -193,9 +196,9 @@ class OmniCommandCoordinator(
                 )
             }
 
-            // 1. Check Pending Safety Gate Confirmation FIRST (Local or Service-Hosted Autonomous Gate)
-            val autonomousGate = AutonomousLoopManager.taskState.value.pendingGate
-            if (autonomousGate != null && OmniAccessibilityService.instance != null) {
+            // 1. Check Pending Safety Gate Confirmation FIRST (Service-hosted queue gate or local gate)
+            val queueGate = TaskQueueRunner.queueState.value.pendingGate
+            if (queueGate != null && OmniAccessibilityService.instance != null) {
                 when (SafetyGateParser.parse(cleaned)) {
                     SafetyDecision.CONFIRM -> {
                         OmniAccessibilityService.instance?.confirmAutonomousSafetyGate(
@@ -208,7 +211,8 @@ class OmniCommandCoordinator(
                     SafetyDecision.UNCLEAR -> {
                         val reprompt = "Confirm karne ke liye OK ya Cancel boliye."
                         _uiState.update { it.copy(statusResponse = reprompt) }
-                        onSpeak(reprompt, false) { onReopenMic() }
+                        HapticFeedback.buzzSafetyGate(appContext)
+                        onSpeak(reprompt) { onReopenMic() }
                     }
                 }
                 return@launch
@@ -226,7 +230,8 @@ class OmniCommandCoordinator(
                     SafetyDecision.UNCLEAR -> {
                         val reprompt = "Confirm karne ke liye OK ya Cancel boliye."
                         _uiState.update { it.copy(statusResponse = reprompt) }
-                        onSpeak(reprompt, false) { onReopenMic() }
+                        HapticFeedback.buzzSafetyGate(appContext)
+                        onSpeak(reprompt) { onReopenMic() }
                     }
                 }
                 return@launch
@@ -251,12 +256,13 @@ class OmniCommandCoordinator(
                     latencyMs = latency,
                     stepCount = matchedRoutine.commands.size
                 )
-                onSpeak(feedback, false, null)
+                HapticFeedback.buzzQueueComplete(appContext)
+                onSpeak(feedback, null)
                 return@launch
             }
 
-            // 3. Check SafeCaller (Contacts Search -> Mandatory Safety Gate)
-            if (SafeCaller.isCallCommand(cleaned)) {
+            // 3. Single-step SafeCaller (if NOT a compound multi-task command)
+            if (!LocalActionRouter.isCompoundMultiTask(cleaned) && SafeCaller.isCallCommand(cleaned)) {
                 val query = SafeCaller.extractContactQuery(cleaned)
                 val match = safeCaller.findContactOrNumber(cleaned)
                 if (match == null) {
@@ -274,16 +280,14 @@ class OmniCommandCoordinator(
                         )
                     }
                     ActivityLogStore.record(cleaned, ExecutionTier.LOCAL_FAST_PATH, msg, latency)
-                    onSpeak(msg, false, null)
+                    onSpeak(msg, null)
                 } else {
                     val prompt = "${match.name} (${match.number}) ko call karu? OK boliye."
                     val pendingCall = PendingSafetyAction(
                         title = "Call ${match.name}",
                         prompt = prompt,
                         actionCategory = "CALL",
-                        onConfirm = {
-                            safeCaller.placeCall(match.number)
-                        }
+                        onConfirm = { safeCaller.placeCall(match.number) }
                     )
                     _uiState.update {
                         it.copy(
@@ -299,13 +303,14 @@ class OmniCommandCoordinator(
                         response = "Awaiting OK confirmation to call ${match.name}.",
                         latencyMs = System.currentTimeMillis() - startTime
                     )
-                    onSpeak(prompt, false) { onReopenMic() }
+                    HapticFeedback.buzzSafetyGate(appContext)
+                    onSpeak(prompt) { onReopenMic() }
                 }
                 return@launch
             }
 
-            // 4. Tier 1 Local Fast-Path Router (Offline < 0.5s, Zero API Quota!)
-            val localResult = localRouter.route(cleaned)
+            // 4. Tier 1 Offline Fast-Path Router (<0.2s, Zero UI Taps)
+            val localResult = localRouter.route(cleaned, allowCompoundBypass = true)
             if (localResult.handled) {
                 val latency = System.currentTimeMillis() - startTime
                 _uiState.update {
@@ -326,365 +331,153 @@ class OmniCommandCoordinator(
                     onDismissOverlay()
                 }
                 if (!localResult.suppressTts && localResult.feedback.isNotBlank()) {
-                    onSpeak(localResult.feedback, false, null)
+                    HapticFeedback.buzzQueueComplete(appContext, playEarcon = false)
+                    onSpeak(localResult.feedback, null)
                 }
                 return@launch
             }
 
-            // 5. Tier 2 Cloud AI Brain (Live Search Grounding OR Step-by-Step Autonomous Agent)
-            val prefs = prefsRepo.getCurrentPrefs()
-            val useLiveSearch = prefs.searchGroundingEnabled && AIPlanner.isLiveSearchQuery(cleaned)
-
-            if (useLiveSearch) {
-                runLiveSearchQuery(cleaned, prefs, startTime)
-            } else {
-                val accService = OmniAccessibilityService.instance
-                if (accService != null) {
-                    // Hand off to AutonomousLoopManager inside OmniAccessibilityService's CoroutineScope
-                    // and close VoiceOverlayActivity so the target app stays 100% in focus!
-                    _uiState.update {
-                        it.copy(
-                            isProcessing = false,
-                            activeTier = if (prefs.enableDeepThinking) ExecutionTier.DEEP_THINK else ExecutionTier.AI_PLANNER,
-                            statusResponse = "Autonomous Agent shuru ho gaya (STOP TASK notification me available hai)…"
-                        )
-                    }
-                    accService.startAutonomousTask(
-                        userGoal = cleaned,
-                        prefs = prefs,
-                        onCloseOverlay = { if (autoDismissOnUiAutomation) onDismissOverlay() }
-                    )
-                } else {
-                    runAutonomousAgentLoop(
-                        userGoal = cleaned,
-                        initialHistory = emptyList(),
-                        startTurn = 1,
-                        prefs = prefs,
-                        sessionStartMs = startTime,
-                        autoDismissOnUiAutomation = autoDismissOnUiAutomation
+            // 5. Tier 2 Local AI Multi-Task Splitter & Sequential Queue Engine (100% Offline)
+            val accService = OmniAccessibilityService.instance
+            if (accService != null) {
+                _uiState.update {
+                    it.copy(
+                        isProcessing = false,
+                        activeTier = if (prefs.enableDeepThinking) ExecutionTier.DEEP_THINK else ExecutionTier.TASK_QUEUE,
+                        statusResponse = "Local AI Task Queue shuru ho gayi (STOP TASK notification me available hai)…"
                     )
                 }
+                accService.startAutonomousTask(
+                    userGoal = cleaned,
+                    prefs = prefs,
+                    onCloseOverlay = { if (autoDismissOnUiAutomation) onDismissOverlay() }
+                )
+            } else {
+                // Accessibility service is OFF -> run INTERNAL subtasks inline so multi-task commands
+                // like "Torch off karo, 6 baje alarm lagao, physics PDF kholo aur song play karo" STILL work!
+                runInlineLocalQueueFallback(cleaned, prefs, startTime, autoDismissOnUiAutomation)
             }
         }
     }
 
-    private suspend fun runLiveSearchQuery(
-        query: String,
+    private suspend fun runInlineLocalQueueFallback(
+        userCommand: String,
         prefs: UserPrefsState,
-        startTime: Long
+        startTime: Long,
+        autoDismissOverlay: Boolean
     ) {
         _uiState.update {
             it.copy(
                 isProcessing = true,
-                activeTier = ExecutionTier.LIVE_SEARCH,
-                statusResponse = "Google Search se live info la raha hu…"
+                activeTier = ExecutionTier.LOCAL_BRAIN,
+                statusResponse = "Local AI command split kar raha hai…"
             )
         }
         try {
-            when (val result = aiPlanner.answerWithGoogleSearch(query, prefs) { partial ->
-                _uiState.update { it.copy(statusResponse = partial) }
-            }) {
-                is SearchAnswerResult.Error -> {
-                    _uiState.update {
-                        it.copy(
-                            isProcessing = false,
-                            errorMessage = result.message,
-                            statusResponse = result.message
-                        )
-                    }
-                    ActivityLogStore.record(
-                        command = query,
-                        tier = ExecutionTier.LIVE_SEARCH,
-                        response = result.message,
-                        latencyMs = System.currentTimeMillis() - startTime,
-                        isError = true
-                    )
-                }
-                is SearchAnswerResult.Success -> {
-                    _uiState.update {
-                        it.copy(
-                            isProcessing = false,
-                            statusResponse = result.reply
-                        )
-                    }
-                    ActivityLogStore.record(
-                        command = query,
-                        tier = ExecutionTier.LIVE_SEARCH,
-                        response = result.reply,
-                        latencyMs = System.currentTimeMillis() - startTime
-                    )
-                    onSpeak(result.reply, prefs.useGeminiTts, null)
-                }
+            val queue = LocalBrainEngine.decomposeCommand(appContext, userCommand, prefs)
+            if (queue.tasks.isEmpty()) {
+                val msg = "Command samajh nahi aaya. Dubara boliye."
+                _uiState.update { it.copy(isProcessing = false, statusResponse = msg) }
+                onSpeak(msg, null)
+                return
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            val err = e.localizedMessage ?: "Live search failed."
-            _uiState.update {
-                it.copy(isProcessing = false, errorMessage = err, statusResponse = err)
-            }
-        }
-    }
 
-    /**
-     * Closed-loop Observe -> Decide 1 Action -> Execute -> Verify Screen Change agent runner.
-     * Supports seamless pause/resume at ASK_OK Safety Gates and enforces MAX_AGENT_TURNS to prevent loops.
-     */
-    private suspend fun runAutonomousAgentLoop(
-        userGoal: String,
-        initialHistory: List<String>,
-        startTurn: Int,
-        prefs: UserPrefsState,
-        sessionStartMs: Long,
-        autoDismissOnUiAutomation: Boolean
-    ): String {
-        val targetTier = if (prefs.enableDeepThinking) ExecutionTier.DEEP_THINK else ExecutionTier.AI_PLANNER
-        val history = initialHistory.toMutableList()
-        var executedUiSteps = 0
+            val summaries = mutableListOf<String>()
+            var endedWithSilentMusic = false
+            var neededAccessibility = false
 
-        _uiState.update {
-            it.copy(
-                isProcessing = true,
-                activeTier = targetTier,
-                errorMessage = null
-            )
-        }
-
-        try {
-            for (turn in startTurn..MAX_AGENT_TURNS) {
+            for ((idx, task) in queue.tasks.withIndex()) {
                 currentCoroutineContext().ensureActive()
-
-                val acc = OmniAccessibilityService.instance
-                val preSnapshot = acc?.captureNumberedScreenSnapshot() ?: ScreenSnapshot(
-                    packageName = "unknown",
-                    formattedElements = "(Accessibility Fingers Engine is OFF — only OPEN_APP, OPEN_URL, DONE, or FAIL available)",
-                    fingerprint = "no_accessibility",
-                    elementCount = 0
-                )
-
                 _uiState.update {
                     it.copy(
-                        isProcessing = true,
-                        stepProgress = StepProgressState(turn, MAX_AGENT_TURNS, "Screen observe kar raha hu…"),
-                        statusResponse = if (turn == 1) "Gemini Autonomous Agent start ho raha hai…" else "Step $turn/$MAX_AGENT_TURNS: Agla action soch raha hu…"
+                        stepProgress = StepProgressState(idx + 1, queue.tasks.size, task.humanSummary()),
+                        statusResponse = "Task ${idx + 1}/${queue.tasks.size}: ${task.humanSummary()}"
                     )
                 }
 
-                val decision = aiPlanner.decideNextAction(
-                    userGoal = userGoal,
-                    stepHistory = history,
-                    currentApp = preSnapshot.packageName,
-                    screenElements = preSnapshot.formattedElements,
-                    prefs = prefs
-                ) { progressMsg ->
-                    _uiState.update { it.copy(statusResponse = progressMsg) }
-                }
-
-                when (decision) {
-                    is AgentTurnResult.Error -> {
-                        _uiState.update {
-                            it.copy(
-                                isProcessing = false,
-                                stepProgress = null,
-                                errorMessage = decision.message,
-                                statusResponse = decision.message
-                            )
+                if (task.requiresOk) {
+                    val prompt = "${task.humanSummary()} karu? OK boliye."
+                    val pendingGate = PendingSafetyAction(
+                        title = task.humanSummary(),
+                        prompt = prompt,
+                        actionCategory = task.action,
+                        onConfirm = {
+                            if (task.action == "CALL") {
+                                val match = safeCaller.findContactOrNumber(task.rawClause)
+                                if (match != null) safeCaller.placeCall(match.number) else "Contact nahi mila."
+                            } else {
+                                "Is external action ke liye Accessibility Fingers Engine ON karein."
+                            }
                         }
-                        ActivityLogStore.record(
-                            command = userGoal,
-                            tier = targetTier,
-                            response = decision.message,
-                            latencyMs = System.currentTimeMillis() - sessionStartMs,
-                            stepCount = executedUiSteps,
-                            isError = true
+                    )
+                    _uiState.update {
+                        it.copy(
+                            isProcessing = false,
+                            stepProgress = null,
+                            activeTier = ExecutionTier.SAFETY_GATE,
+                            pendingSafetyAction = pendingGate,
+                            statusResponse = prompt
                         )
-                        return decision.message
                     }
+                    HapticFeedback.buzzSafetyGate(appContext)
+                    onSpeak(prompt) { onReopenMic() }
+                    return
+                }
 
-                    is AgentTurnResult.Success -> {
-                        val action = decision.agentAction
-                        val stepLabel = action.reason.ifBlank { action.action }
+                if (task.type == PlannedTaskType.EXTERNAL) {
+                    neededAccessibility = true
+                    summaries.add("External step '${task.humanSummary()}' ke liye Accessibility ON karein.")
+                    continue
+                }
 
-                        when {
-                            action.action == "DONE" -> {
-                                val displaySummary = action.speak.ifBlank {
-                                    action.reason.ifBlank { "Playback started with no-break rule" }
-                                }
-                                _uiState.update {
-                                    it.copy(
-                                        isProcessing = false,
-                                        stepProgress = null,
-                                        statusResponse = displaySummary
-                                    )
-                                }
-                                ActivityLogStore.record(
-                                    command = userGoal,
-                                    tier = targetTier,
-                                    response = displaySummary,
-                                    latencyMs = System.currentTimeMillis() - sessionStartMs,
-                                    stepCount = executedUiSteps
-                                )
-                                // STRICT NO-BREAK RULE: when speak is empty (""), never invoke TTS and dismiss overlay immediately
-                                if (action.speak.isBlank()) {
-                                    if (autoDismissOnUiAutomation) onDismissOverlay()
-                                } else {
-                                    onSpeak(action.speak, prefs.useGeminiTts) {
-                                        if (autoDismissOnUiAutomation && executedUiSteps > 0) {
-                                            onDismissOverlay()
-                                        }
-                                    }
-                                }
-                                return displaySummary
-                            }
-
-                            action.action == "FAIL" -> {
-                                _uiState.update {
-                                    it.copy(
-                                        isProcessing = false,
-                                        stepProgress = null,
-                                        errorMessage = action.speak,
-                                        statusResponse = action.speak
-                                    )
-                                }
-                                ActivityLogStore.record(
-                                    command = userGoal,
-                                    tier = targetTier,
-                                    response = action.speak,
-                                    latencyMs = System.currentTimeMillis() - sessionStartMs,
-                                    stepCount = executedUiSteps,
-                                    isError = true
-                                )
-                                onSpeak(action.speak, false, null)
-                                return action.speak
-                            }
-
-                            action.action == "ASK_OK" -> {
-                                val resumedHistory = history.toList() +
-                                    "ASK_OK requested (${action.reason}) -> User confirmed: OK, proceed with this action."
-                                val pendingGate = PendingSafetyAction(
-                                    title = action.reason.ifBlank { userGoal },
-                                    prompt = action.speak,
-                                    actionCategory = "AUTONOMOUS_GATE",
-                                    managesOwnCompletion = true,
-                                    onConfirm = {
-                                        runAutonomousAgentLoop(
-                                            userGoal = userGoal,
-                                            initialHistory = resumedHistory,
-                                            startTurn = turn + 1,
-                                            prefs = prefs,
-                                            sessionStartMs = sessionStartMs,
-                                            autoDismissOnUiAutomation = autoDismissOnUiAutomation
-                                        )
-                                    }
-                                )
-                                _uiState.update {
-                                    it.copy(
-                                        isProcessing = false,
-                                        stepProgress = null,
-                                        activeTier = ExecutionTier.SAFETY_GATE,
-                                        pendingSafetyAction = pendingGate,
-                                        statusResponse = action.speak
-                                    )
-                                }
-                                ActivityLogStore.record(
-                                    command = userGoal,
-                                    tier = ExecutionTier.SAFETY_GATE,
-                                    response = "Paused at Step $turn (ASK_OK): ${action.speak}",
-                                    latencyMs = System.currentTimeMillis() - sessionStartMs,
-                                    stepCount = executedUiSteps
-                                )
-                                onSpeak(action.speak, false) { onReopenMic() }
-                                return action.speak
-                            }
-
-                            else -> {
-                                _uiState.update {
-                                    it.copy(
-                                        isProcessing = true,
-                                        stepProgress = StepProgressState(turn, MAX_AGENT_TURNS, stepLabel),
-                                        statusResponse = "${action.action}: $stepLabel"
-                                    )
-                                }
-
-                                val outcome = stepExecutor.executeSingleAction(action)
-                                if (outcome.missingAccessibility) {
-                                    val msg = "Is multi-step task ke liye Control Center me Accessibility Fingers Engine ON karein."
-                                    _uiState.update {
-                                        it.copy(
-                                            isProcessing = false,
-                                            stepProgress = null,
-                                            errorMessage = msg,
-                                            statusResponse = msg
-                                        )
-                                    }
-                                    ActivityLogStore.record(
-                                        command = userGoal,
-                                        tier = targetTier,
-                                        response = msg,
-                                        latencyMs = System.currentTimeMillis() - sessionStartMs,
-                                        stepCount = executedUiSteps,
-                                        isError = true
-                                    )
-                                    onSpeak(msg, false, null)
-                                    return msg
-                                }
-
-                                executedUiSteps++
-                                val screenSuffix = if (outcome.checkScreenChange && acc != null) {
-                                    val postSnapshot = acc.captureNumberedScreenSnapshot()
-                                    if (postSnapshot.fingerprint == preSnapshot.fingerprint) {
-                                        " (screen unchanged)"
-                                    } else {
-                                        " (screen updated: ${postSnapshot.packageName})"
-                                    }
-                                } else {
-                                    ""
-                                }
-                                history.add("${outcome.historyEntry}$screenSuffix")
-                            }
+                val res = withContext(Dispatchers.Main) {
+                    localRouter.route(task.rawClause.ifBlank { task.value }, allowCompoundBypass = false)
+                }
+                if (res.handled) {
+                    if (res.feedback.isNotBlank()) summaries.add(res.feedback)
+                    if (res.suppressTts) {
+                        endedWithSilentMusic = true
+                        if (res.dismissOverlayImmediately && autoDismissOverlay) {
+                            onDismissOverlay()
                         }
                     }
                 }
+                delay(280L)
             }
 
-            val capMsg = "$MAX_AGENT_TURNS steps poore ho gaye, safe loop limit par ruk gaya hu."
+            val finalMsg = when {
+                endedWithSilentMusic -> "Playback started with no-break rule"
+                neededAccessibility -> summaries.joinToString(" ")
+                summaries.isNotEmpty() -> "Sabhi ${queue.tasks.size} tasks complete: ${summaries.joinToString(" · ")}"
+                else -> "External apps control karne ke liye Control Center me Accessibility Fingers Engine ON karein."
+            }
+
             _uiState.update {
                 it.copy(
                     isProcessing = false,
                     stepProgress = null,
-                    statusResponse = capMsg
+                    activeTier = ExecutionTier.TASK_QUEUE,
+                    statusResponse = finalMsg
                 )
             }
             ActivityLogStore.record(
-                command = userGoal,
-                tier = targetTier,
-                response = capMsg,
-                latencyMs = System.currentTimeMillis() - sessionStartMs,
-                stepCount = executedUiSteps
+                command = userCommand,
+                tier = ExecutionTier.TASK_QUEUE,
+                response = finalMsg,
+                latencyMs = System.currentTimeMillis() - startTime,
+                stepCount = queue.tasks.size
             )
-            onSpeak(capMsg, false, null)
-            return capMsg
+            if (!endedWithSilentMusic) {
+                HapticFeedback.buzzQueueComplete(appContext)
+                onSpeak(finalMsg, null)
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            val errMsg = e.localizedMessage ?: "Autonomous workflow me error aaya."
+            val err = e.localizedMessage ?: "Local AI queue me error aaya."
             _uiState.update {
-                it.copy(
-                    isProcessing = false,
-                    stepProgress = null,
-                    errorMessage = errMsg,
-                    statusResponse = errMsg
-                )
+                it.copy(isProcessing = false, stepProgress = null, errorMessage = err, statusResponse = err)
             }
-            ActivityLogStore.record(
-                command = userGoal,
-                tier = targetTier,
-                response = errMsg,
-                latencyMs = System.currentTimeMillis() - sessionStartMs,
-                stepCount = executedUiSteps,
-                isError = true
-            )
-            return errMsg
         }
     }
 
@@ -701,10 +494,8 @@ class OmniCommandCoordinator(
             )
         }
         val outcome = pending.onConfirm()
-        if (pending.managesOwnCompletion) {
-            // Resumed autonomous loop already updated state, logged activity, and spoke final result
-            return
-        }
+        if (pending.managesOwnCompletion) return
+
         _uiState.update {
             it.copy(
                 isProcessing = false,
@@ -718,7 +509,8 @@ class OmniCommandCoordinator(
             response = outcome,
             latencyMs = System.currentTimeMillis() - start
         )
-        onSpeak(outcome, false) {
+        HapticFeedback.buzzQueueComplete(appContext)
+        onSpeak(outcome) {
             if (autoDismissAfter) onDismissOverlay()
         }
     }

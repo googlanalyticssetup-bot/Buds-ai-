@@ -1,14 +1,18 @@
 package com.example.ui
 
 import android.app.Application
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.actions.BlindFileAssistant
+import com.example.actions.PdfReadingState
 import com.example.brain.ActivityLogStore
-import com.example.brain.AutonomousLoopManager
-import com.example.brain.AutonomousTaskState
 import com.example.brain.CommandTrace
-import com.example.brain.GeminiTtsSynthesizer
+import com.example.brain.LocalBrainEngine
+import com.example.brain.LocalModelState
 import com.example.brain.OmniCommandCoordinator
+import com.example.brain.QueueExecutionState
+import com.example.brain.TaskQueueRunner
 import com.example.brain.VoiceSessionUiState
 import com.example.music.MediaControlAction
 import com.example.music.MusicPlaybackState
@@ -19,6 +23,8 @@ import com.example.routines.UserPreferencesRepository
 import com.example.routines.UserPrefsState
 import com.example.service.FloatingAssistantOverlayService
 import com.example.service.OmniAccessibilityService
+import com.example.setup.DownloadCenter
+import com.example.setup.DownloadCenterState
 import com.example.speech.SpeechManager
 import com.example.ui.theme.AppThemeMode
 import com.example.util.PermissionHealth
@@ -41,7 +47,6 @@ class OmniMainViewModel(application: Application) : AndroidViewModel(application
     private val appContext = application.applicationContext
     private val prefsRepo = UserPreferencesRepository(appContext)
     private val routineRunner = RoutineRunner(appContext)
-    private val geminiTts = GeminiTtsSynthesizer()
 
     private val _selectedTab = MutableStateFlow(OmniTab.CONTROL)
     val selectedTab: StateFlow<OmniTab> = _selectedTab.asStateFlow()
@@ -56,27 +61,30 @@ class OmniMainViewModel(application: Application) : AndroidViewModel(application
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), UserPreferencesRepository.defaultRoutines())
 
     val activityLogs: StateFlow<List<CommandTrace>> = ActivityLogStore.entries
-
     val isFloatingOrbActive: StateFlow<Boolean> = FloatingAssistantOverlayService.isRunning
-
-    val autonomousTaskState: StateFlow<AutonomousTaskState> = AutonomousLoopManager.taskState
-
+    val queueState: StateFlow<QueueExecutionState> = TaskQueueRunner.queueState
     val musicPlaybackState: StateFlow<MusicPlaybackState> = OmniMusicPlaybackService.playbackState
+    val downloadState: StateFlow<DownloadCenterState> = DownloadCenter.state
+    val localModelState: StateFlow<LocalModelState> = LocalBrainEngine.modelState
+    val pdfReadingState: StateFlow<PdfReadingState> = BlindFileAssistant.readingState
 
     private var speechManager: SpeechManager? = null
 
     private val coordinator = OmniCommandCoordinator(
         context = appContext,
         scope = viewModelScope,
-        onSpeak = { text, useGeminiTts, onDone ->
-            speakOutput(text, useGeminiTts, onDone)
-        },
+        onSpeak = { text, onDone -> speakOutput(text, onDone) },
+        onStopSpeaking = { speechManager?.stopSpeaking() },
         onReopenMic = {
             ensureSpeechManager().startListening(userPrefs.value.defaultLanguage)
         }
     )
 
     val sessionState: StateFlow<VoiceSessionUiState> = coordinator.uiState
+
+    init {
+        refreshSystemSetup()
+    }
 
     private fun ensureSpeechManager(): SpeechManager {
         speechManager?.let { return it }
@@ -93,19 +101,8 @@ class OmniMainViewModel(application: Application) : AndroidViewModel(application
         return mgr
     }
 
-    private fun speakOutput(text: String, useGeminiTts: Boolean, onDone: (() -> Unit)?) {
-        if (useGeminiTts) {
-            viewModelScope.launch {
-                val played = geminiTts.speakIfAvailable(text)
-                if (played) {
-                    onDone?.invoke()
-                } else {
-                    ensureSpeechManager().speak(text, onDone)
-                }
-            }
-        } else {
-            ensureSpeechManager().speak(text, onDone)
-        }
+    private fun speakOutput(text: String, onDone: (() -> Unit)? = null) {
+        ensureSpeechManager().speak(text, onDone)
     }
 
     fun selectTab(tab: OmniTab) {
@@ -114,6 +111,64 @@ class OmniMainViewModel(application: Application) : AndroidViewModel(application
 
     fun refreshPermissions() {
         _permissionHealth.value = PermissionHealth.snapshot(appContext)
+        refreshSystemSetup()
+    }
+
+    fun refreshSystemSetup() {
+        DownloadCenter.refresh(appContext)
+        LocalBrainEngine.refreshModelAvailability(appContext)
+    }
+
+    fun startSpeechPackDownload() {
+        DownloadCenter.startSpeechPackDownload(appContext) { spokenMilestone ->
+            speakOutput(spokenMilestone)
+        }
+    }
+
+    fun startLocalModelDownload() {
+        DownloadCenter.startLocalModelDownload(appContext) { spokenMilestone ->
+            LocalBrainEngine.refreshModelAvailability(appContext)
+            speakOutput(spokenMilestone)
+        }
+    }
+
+    fun importLocalModel(uri: Uri) {
+        DownloadCenter.importLocalModelFromUri(appContext, uri) { spokenMilestone ->
+            LocalBrainEngine.refreshModelAvailability(appContext)
+            speakOutput(spokenMilestone)
+        }
+    }
+
+    fun unloadLocalModel() {
+        LocalBrainEngine.trimMemory()
+        speakOutput("Local AI model unload kar diya, RAM free ho gayi.")
+    }
+
+    fun pickAndReadPdf(uri: Uri) {
+        BlindFileAssistant.startReadingPdfUri(appContext, uri) { text, onDone ->
+            speakOutput(text, onDone)
+        }
+    }
+
+    fun pdfPreviousPage() {
+        BlindFileAssistant.previousPage(appContext) { text, onDone -> speakOutput(text, onDone) }
+    }
+
+    fun pdfNextPage() {
+        BlindFileAssistant.nextPage(appContext) { text, onDone -> speakOutput(text, onDone) }
+    }
+
+    fun pdfPauseOrResume() {
+        if (pdfReadingState.value.isPaused) {
+            BlindFileAssistant.resumeReading(appContext) { text, onDone -> speakOutput(text, onDone) }
+        } else {
+            BlindFileAssistant.pauseReading { speechManager?.stopSpeaking() }
+        }
+    }
+
+    fun pdfStopReading() {
+        val msg = BlindFileAssistant.stopReading { speechManager?.stopSpeaking() }
+        speakOutput(msg)
     }
 
     fun submitTextCommand(command: String) {
@@ -133,6 +188,7 @@ class OmniMainViewModel(application: Application) : AndroidViewModel(application
     fun confirmPendingAction() = coordinator.confirmPendingSafetyAction()
     fun cancelPendingAction() = coordinator.cancelPendingSafetyAction()
     fun cancelActiveTask() = coordinator.cancelActiveTask()
+
     fun stopAutonomousTask() {
         OmniAccessibilityService.instance?.stopAutonomousTask(announce = true)
     }
@@ -178,7 +234,7 @@ class OmniMainViewModel(application: Application) : AndroidViewModel(application
             latencyMs = 15L,
             stepCount = routine.commands.size
         )
-        speakOutput(feedback, false, null)
+        speakOutput(feedback)
     }
 
     fun updatePreferredChatApp(app: String) {
@@ -197,26 +253,30 @@ class OmniMainViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun updateUseGeminiTts(enabled: Boolean) {
-        viewModelScope.launch { prefsRepo.updateUseGeminiTts(enabled) }
-    }
-
     fun updateDeepThinking(enabled: Boolean) {
         viewModelScope.launch { prefsRepo.updateDeepThinking(enabled) }
     }
 
-    fun updateSearchGrounding(enabled: Boolean) {
-        viewModelScope.launch { prefsRepo.updateSearchGrounding(enabled) }
+    fun updateAlexaHandsFreeMode(enabled: Boolean) {
+        viewModelScope.launch { prefsRepo.updateAlexaHandsFreeMode(enabled) }
+    }
+
+    fun updateHighContrastBlindMode(enabled: Boolean) {
+        viewModelScope.launch { prefsRepo.updateHighContrastBlindMode(enabled) }
+    }
+
+    fun updateSpokenNarration(enabled: Boolean) {
+        viewModelScope.launch { prefsRepo.updateSpokenNarration(enabled) }
+    }
+
+    fun updateAutoUnloadIdleModel(enabled: Boolean) {
+        viewModelScope.launch { prefsRepo.updateAutoUnloadIdleModel(enabled) }
     }
 
     fun updateThemeMode(mode: AppThemeMode) {
         viewModelScope.launch { prefsRepo.updateThemeMode(mode.storageKey) }
     }
 
-    /**
-     * Toggles the system-wide draggable glassmorphic floating activation orb.
-     * Returns false when SYSTEM_ALERT_WINDOW permission must be granted first.
-     */
     fun toggleFloatingOrb(): Boolean {
         return if (FloatingAssistantOverlayService.isRunning.value) {
             FloatingAssistantOverlayService.stop(appContext)

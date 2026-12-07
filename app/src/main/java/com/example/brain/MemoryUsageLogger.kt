@@ -62,6 +62,8 @@ object MemoryUsageLogger {
         )
     }
 
+    fun currentHeapUsedMb(): Int = captureSnapshot().totalAllocatedMb.toInt()
+
     fun logTurnHeapUsage(
         step: Int,
         actionLabel: String,
@@ -75,5 +77,12 @@ object MemoryUsageLogger {
             Log.w(TAG, line)
         }
         return snapshot
+    }
+
+    fun logTurnHeapUsage(
+        step: Int,
+        retainedNodes: Int
+    ): Int {
+        return logTurnHeapUsage(step, "REACT_TURN", retainedNodes).totalAllocatedMb.toInt()
     }
 }

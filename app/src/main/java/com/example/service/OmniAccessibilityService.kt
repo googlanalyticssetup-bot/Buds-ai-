@@ -10,7 +10,8 @@ import android.os.Bundle
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
-import com.example.brain.AutonomousLoopManager
+import com.example.brain.LocalBrainEngine
+import com.example.brain.TaskQueueRunner
 import com.example.routines.UserPrefsState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -51,7 +52,7 @@ class OmniAccessibilityService : AccessibilityService() {
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private lateinit var autonomousLoopManager: AutonomousLoopManager
+    private lateinit var taskQueueRunner: TaskQueueRunner
     private var youtubeFallbackJob: Job? = null
 
     private val nodeCacheLock = Any()
@@ -60,7 +61,7 @@ class OmniAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        autonomousLoopManager = AutonomousLoopManager(this, serviceScope)
+        taskQueueRunner = TaskQueueRunner(this, serviceScope)
         instance = this
     }
 
@@ -76,19 +77,21 @@ class OmniAccessibilityService : AccessibilityService() {
         super.onTrimMemory(level)
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
             clearNodeCache()
+            LocalBrainEngine.trimMemory()
         }
     }
 
     override fun onLowMemory() {
         super.onLowMemory()
         clearNodeCache()
+        LocalBrainEngine.trimMemory()
     }
 
     override fun onDestroy() {
         youtubeFallbackJob?.cancel()
         youtubeFallbackJob = null
-        if (::autonomousLoopManager.isInitialized) {
-            autonomousLoopManager.release()
+        if (::taskQueueRunner.isInitialized) {
+            taskQueueRunner.release()
         }
         clearNodeCache()
         serviceScope.cancel()
@@ -96,32 +99,32 @@ class OmniAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    // --- Autonomous ReAct Loop Entry Points (hosted inside AccessibilityService scope) ---
+    // --- Sequential Multi-Task Queue & External ReAct Entry Points ---
     fun startAutonomousTask(
         userGoal: String,
         prefs: UserPrefsState,
         onCloseOverlay: () -> Unit = {}
     ) {
-        if (::autonomousLoopManager.isInitialized) {
-            autonomousLoopManager.startTask(userGoal, prefs, onCloseOverlay)
+        if (::taskQueueRunner.isInitialized) {
+            taskQueueRunner.startQueue(userGoal, prefs, onCloseOverlay)
         }
     }
 
     fun confirmAutonomousSafetyGate(onCloseOverlay: () -> Unit = {}) {
-        if (::autonomousLoopManager.isInitialized) {
-            autonomousLoopManager.confirmPendingGate(onCloseOverlay)
+        if (::taskQueueRunner.isInitialized) {
+            taskQueueRunner.confirmPendingGate(onCloseOverlay)
         }
     }
 
     fun cancelAutonomousSafetyGate() {
-        if (::autonomousLoopManager.isInitialized) {
-            autonomousLoopManager.cancelPendingGate()
+        if (::taskQueueRunner.isInitialized) {
+            taskQueueRunner.cancelPendingGate()
         }
     }
 
     fun stopAutonomousTask(announce: Boolean = true) {
-        if (::autonomousLoopManager.isInitialized) {
-            autonomousLoopManager.stopTask(announce)
+        if (::taskQueueRunner.isInitialized) {
+            taskQueueRunner.stopTask(announce)
         }
     }
 

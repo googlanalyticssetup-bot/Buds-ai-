@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -25,6 +26,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AccessibilityNew
 import androidx.compose.material.icons.filled.Assistant
+import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
@@ -72,14 +74,19 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.example.R
-import com.example.brain.AutonomousTaskState
+import com.example.actions.PdfReadingState
+import com.example.brain.LocalModelState
+import com.example.brain.PlannedTaskStatus
+import com.example.brain.QueueExecutionState
 import com.example.brain.VoiceSessionUiState
 import com.example.music.MediaControlAction
 import com.example.music.MusicPlaybackState
+import com.example.setup.DownloadCenterState
 import com.example.ui.theme.AppThemeMode
 import com.example.ui.theme.LocalOmniColors
 import com.example.util.PermissionHealthSnapshot
@@ -88,8 +95,11 @@ import com.example.util.PermissionHealthSnapshot
 fun ControlCenterTab(
     health: PermissionHealthSnapshot,
     sessionState: VoiceSessionUiState,
-    autonomousTaskState: AutonomousTaskState,
+    queueState: QueueExecutionState,
     musicPlaybackState: MusicPlaybackState,
+    downloadState: DownloadCenterState,
+    localModelState: LocalModelState,
+    pdfReadingState: PdfReadingState,
     isFloatingOrbActive: Boolean,
     themeMode: AppThemeMode,
     onCycleThemeMode: () -> Unit,
@@ -97,6 +107,15 @@ fun ControlCenterTab(
     onToggleFloatingOrb: () -> Unit,
     onStopAutonomousTask: () -> Unit,
     onMusicControl: (MediaControlAction) -> Unit,
+    onDownloadSpeechPack: () -> Unit,
+    onDownloadLocalModel: () -> Unit,
+    onImportLocalModel: () -> Unit,
+    onUnloadLocalModel: () -> Unit,
+    onPickPdfToRead: () -> Unit,
+    onPdfPreviousPage: () -> Unit,
+    onPdfPauseOrResume: () -> Unit,
+    onPdfNextPage: () -> Unit,
+    onPdfStopReading: () -> Unit,
     onRunCommand: (String) -> Unit,
     onToggleInlineMic: () -> Unit,
     onConfirmSafety: () -> Unit,
@@ -108,30 +127,31 @@ fun ControlCenterTab(
     onOpenAccessibility: () -> Unit,
     onOpenNotificationAccess: () -> Unit,
     onOpenOverlaySettings: () -> Unit,
+    onOpenBatteryOptimization: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var commandText by rememberSaveable { mutableStateOf("") }
     val quickChips = remember {
         listOf(
-            "Song play karo",
+            "Torch off karo, 6 baje alarm lagao aur song play karo",
+            "My files se pehla song play karo",
+            "PDF padh kar sunao",
             "Battery kitni hai",
-            "Torch on karo",
-            "Volume kam karo",
-            "Alarm 6:30 subah",
-            "Aaj ka mausam kaisa hai"
+            "Screen padho",
+            "Study mode"
         )
     }
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, top = 14.dp, end = 16.dp, bottom = 88.dp),
+        contentPadding = PaddingValues(start = 16.dp, top = 14.dp, end = 16.dp, bottom = 92.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // 1. Live Autonomous ReAct Loop Status Banner (with instant STOP TASK button)
-        if (autonomousTaskState.isRunning || autonomousTaskState.pendingGate != null) {
+        // 1. Live Multi-Task Queue & External ReAct Banner (with instant STOP TASK button)
+        if (queueState.isRunning || queueState.pendingGate != null) {
             item {
-                AutonomousAgentBannerCard(
-                    state = autonomousTaskState,
+                TaskQueueBannerCard(
+                    state = queueState,
                     onStopTask = onStopAutonomousTask,
                     onConfirmGate = onConfirmSafety,
                     onCancelGate = onCancelSafety
@@ -139,7 +159,20 @@ fun ControlCenterTab(
             }
         }
 
-        // 1b. Active No-Break Local Music Queue Bar
+        // 1b. Active Blind-Accessible PDF Reader Mini-Bar
+        if (pdfReadingState.isActive) {
+            item {
+                PdfReaderMiniCard(
+                    state = pdfReadingState,
+                    onPreviousPage = onPdfPreviousPage,
+                    onPauseOrResume = onPdfPauseOrResume,
+                    onNextPage = onPdfNextPage,
+                    onStopReading = onPdfStopReading
+                )
+            }
+        }
+
+        // 1c. Active No-Break Local Music Queue Bar
         if (musicPlaybackState.isActive) {
             item {
                 NowPlayingMiniCard(
@@ -161,7 +194,20 @@ fun ControlCenterTab(
             )
         }
 
-        // 2. Live Command Console (Tier 1 Offline -> Tier 2 Gemini AI)
+        // 3. First-Launch Hardware Profiler & Offline AI / Speech Download Center
+        item {
+            OfflineSetupCard(
+                downloadState = downloadState,
+                localModelState = localModelState,
+                onDownloadSpeechPack = onDownloadSpeechPack,
+                onDownloadLocalModel = onDownloadLocalModel,
+                onImportLocalModel = onImportLocalModel,
+                onUnloadLocalModel = onUnloadLocalModel,
+                onPickPdfToRead = onPickPdfToRead
+            )
+        }
+
+        // 4. Live Offline Command Console (Tier 1 Fast-Path + Tier 2 Multi-Task Queue)
         item {
             CommandTesterCard(
                 commandText = commandText,
@@ -181,44 +227,33 @@ fun ControlCenterTab(
             )
         }
 
-        // 3. Section Heading for Permission Health
+        // 5. Section Heading for 8-Item Blind-Accessible Permission Health
         item {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 4.dp),
+                    .padding(top = 4.dp)
+                    .semantics(mergeDescendants = true) {},
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Permission Health",
+                    text = "Permission Health (TalkBack Ready)",
                     style = MaterialTheme.typography.titleLarge,
                     color = MaterialTheme.colorScheme.onBackground
                 )
                 Text(
                     text = "${health.readyCount}/${health.totalCount} Active",
-                    style = MaterialTheme.typography.labelMedium,
+                    style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.primary
                 )
             }
         }
 
-        // 4. Permission Health Checklist Cards
+        // 6. 8-Item High-Contrast Permission Health Checklist Cards
         item {
             PermissionRowCard(
-                title = "Microphone Access",
-                subtitle = "Native Hinglish/Hindi SpeechRecognizer",
-                icon = Icons.Filled.Mic,
-                isGranted = health.hasMic,
-                actionLabel = "Grant",
-                testTag = "perm_mic_button",
-                onClick = onGrantMic
-            )
-        }
-
-        item {
-            PermissionRowCard(
-                title = "Default Digital Assistant",
+                title = "1. Default Digital Assistant",
                 subtitle = "Trigger hands-free from Power/Home gesture",
                 icon = Icons.Filled.Assistant,
                 isGranted = health.isDefaultAssistant,
@@ -230,8 +265,8 @@ fun ControlCenterTab(
 
         item {
             PermissionRowCard(
-                title = "Fingers Engine (Accessibility)",
-                subtitle = "Tap buttons, type text, scroll & read screen",
+                title = "2. Fingers Engine (Accessibility)",
+                subtitle = "Tap buttons, type text, scroll & control external apps",
                 icon = Icons.Filled.AccessibilityNew,
                 isGranted = health.hasAccessibility,
                 actionLabel = "Enable",
@@ -242,7 +277,19 @@ fun ControlCenterTab(
 
         item {
             PermissionRowCard(
-                title = "SafeCaller (Contacts & Call)",
+                title = "3. Microphone Access",
+                subtitle = "Offline Vosk + Hinglish/Hindi SpeechRecognizer",
+                icon = Icons.Filled.Mic,
+                isGranted = health.hasMic,
+                actionLabel = "Grant",
+                testTag = "perm_mic_button",
+                onClick = onGrantMic
+            )
+        }
+
+        item {
+            PermissionRowCard(
+                title = "4. SafeCaller (Contacts & Call)",
                 subtitle = "Voice contact lookup with OK Safety Gate",
                 icon = Icons.Filled.Call,
                 isGranted = health.hasContactsAndCall,
@@ -254,19 +301,7 @@ fun ControlCenterTab(
 
         item {
             PermissionRowCard(
-                title = "Notification Reader",
-                subtitle = "Read incoming WhatsApp, SMS & Gmail aloud",
-                icon = Icons.Filled.NotificationsActive,
-                isGranted = health.hasNotificationAccess,
-                actionLabel = "Allow",
-                testTag = "perm_notification_button",
-                onClick = onOpenNotificationAccess
-            )
-        }
-
-        item {
-            PermissionRowCard(
-                title = stringResource(R.string.perm_audio_library_title),
+                title = "5. ${stringResource(R.string.perm_audio_library_title)}",
                 subtitle = stringResource(R.string.perm_audio_library_subtitle),
                 icon = Icons.Filled.LibraryMusic,
                 isGranted = health.hasAudioMedia,
@@ -278,13 +313,37 @@ fun ControlCenterTab(
 
         item {
             PermissionRowCard(
-                title = "Display Over Other Apps",
-                subtitle = "Translucent glassmorphic overlay on any screen",
+                title = "6. Notification Reader",
+                subtitle = "Read incoming WhatsApp, SMS & Gmail aloud",
+                icon = Icons.Filled.NotificationsActive,
+                isGranted = health.hasNotificationAccess,
+                actionLabel = "Allow",
+                testTag = "perm_notification_button",
+                onClick = onOpenNotificationAccess
+            )
+        }
+
+        item {
+            PermissionRowCard(
+                title = "7. Display Over Other Apps",
+                subtitle = "Floating orb & voice overlay on any screen",
                 icon = Icons.Filled.Layers,
                 isGranted = health.hasOverlay,
                 actionLabel = "Allow",
                 testTag = "perm_overlay_button",
                 onClick = onOpenOverlaySettings
+            )
+        }
+
+        item {
+            PermissionRowCard(
+                title = "8. Ignore Battery Optimizations",
+                subtitle = "Keep background music, PDF reader & voice tasks alive",
+                icon = Icons.Filled.BatteryChargingFull,
+                isGranted = health.isIgnoringBatteryOptimizations,
+                actionLabel = "Allow",
+                testTag = "perm_battery_button",
+                onClick = onOpenBatteryOptimization
             )
         }
     }
@@ -333,7 +392,7 @@ private fun NowPlayingMiniCard(
             }
             IconButton(
                 onClick = { onControl(MediaControlAction.PREVIOUS) },
-                modifier = Modifier.testTag("music_prev_button")
+                modifier = Modifier.size(48.dp).testTag("music_prev_button")
             ) {
                 Icon(Icons.Filled.SkipPrevious, contentDescription = "Previous song")
             }
@@ -341,7 +400,7 @@ private fun NowPlayingMiniCard(
                 onClick = {
                     onControl(if (state.isPlaying) MediaControlAction.PAUSE else MediaControlAction.RESUME)
                 },
-                modifier = Modifier.testTag("music_play_pause_button")
+                modifier = Modifier.size(48.dp).testTag("music_play_pause_button")
             ) {
                 Icon(
                     imageVector = if (state.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
@@ -350,13 +409,13 @@ private fun NowPlayingMiniCard(
             }
             IconButton(
                 onClick = { onControl(MediaControlAction.NEXT) },
-                modifier = Modifier.testTag("music_next_button")
+                modifier = Modifier.size(48.dp).testTag("music_next_button")
             ) {
                 Icon(Icons.Filled.SkipNext, contentDescription = "Next song")
             }
             IconButton(
                 onClick = { onControl(MediaControlAction.STOP) },
-                modifier = Modifier.testTag("music_stop_button")
+                modifier = Modifier.size(48.dp).testTag("music_stop_button")
             ) {
                 Icon(Icons.Filled.Stop, contentDescription = "Stop music")
             }
@@ -365,14 +424,15 @@ private fun NowPlayingMiniCard(
 }
 
 @Composable
-private fun AutonomousAgentBannerCard(
-    state: AutonomousTaskState,
+private fun TaskQueueBannerCard(
+    state: QueueExecutionState,
     onStopTask: () -> Unit,
     onConfirmGate: () -> Unit,
     onCancelGate: () -> Unit
 ) {
     val omniColors = LocalOmniColors.current
     val isGate = state.pendingGate != null
+    val totalTasks = state.tasks.size.coerceAtLeast(1)
 
     Card(
         shape = RoundedCornerShape(20.dp),
@@ -380,8 +440,8 @@ private fun AutonomousAgentBannerCard(
             containerColor = if (isGate) omniColors.safetyContainer else MaterialTheme.colorScheme.primaryContainer
         ),
         border = BorderStroke(
-            width = 1.dp,
-            color = if (isGate) omniColors.safetyAccent.copy(alpha = 0.55f) else MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+            width = 1.5.dp,
+            color = if (isGate) omniColors.safetyAccent.copy(alpha = 0.6f) else MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
         ),
         modifier = Modifier
             .fillMaxWidth()
@@ -395,9 +455,9 @@ private fun AutonomousAgentBannerCard(
             ) {
                 Text(
                     text = if (isGate) {
-                        "Safety Gate · Step ${state.currentStep}/${state.maxSteps}"
+                        "Safety Gate · Task ${state.currentTaskIndex + 1}/$totalTasks"
                     } else {
-                        "Autonomous ReAct · Step ${state.currentStep}/${state.maxSteps}"
+                        "Local AI Queue · Task ${state.currentTaskIndex + 1}/$totalTasks"
                     },
                     style = MaterialTheme.typography.titleSmall,
                     color = if (isGate) omniColors.safetyAccent else MaterialTheme.colorScheme.onPrimaryContainer,
@@ -409,8 +469,10 @@ private fun AutonomousAgentBannerCard(
                         containerColor = MaterialTheme.colorScheme.error,
                         contentColor = MaterialTheme.colorScheme.onError
                     ),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                    modifier = Modifier.testTag("stop_autonomous_task_button")
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("stop_autonomous_task_button")
                 ) {
                     Icon(
                         imageVector = Icons.Filled.Stop,
@@ -429,19 +491,38 @@ private fun AutonomousAgentBannerCard(
                 color = MaterialTheme.colorScheme.onSurface
             )
 
-            state.lastHeapMb?.let { heapMb ->
-                Spacer(modifier = Modifier.height(4.dp))
+            if (state.tasks.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                state.tasks.forEach { task ->
+                    val statusMark = when (task.status) {
+                        PlannedTaskStatus.COMPLETED -> "✓"
+                        PlannedTaskStatus.RUNNING -> "▶"
+                        PlannedTaskStatus.AWAITING_OK -> "!"
+                        PlannedTaskStatus.SKIPPED -> "–"
+                        PlannedTaskStatus.FAILED -> "✕"
+                        PlannedTaskStatus.PENDING -> "•"
+                    }
+                    Text(
+                        text = "$statusMark ${task.id}. [${task.type.name}] ${task.humanSummary()}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.9f)
+                    )
+                }
+            }
+
+            if (state.lastHeapMb > 0) {
+                Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = String.format(java.util.Locale.US, "Heap: %.1f MB / <300 MB budget", heapMb),
+                    text = "Heap: ${state.lastHeapMb} MB · Offline Local Runtime",
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (heapMb < 300.0) omniColors.readyAccent else MaterialTheme.colorScheme.error
+                    color = if (state.lastHeapMb < 300) omniColors.readyAccent else MaterialTheme.colorScheme.error
                 )
             }
 
             if (state.isRunning) {
                 Spacer(modifier = Modifier.height(10.dp))
                 LinearProgressIndicator(
-                    progress = { state.currentStep.toFloat() / state.maxSteps.coerceAtLeast(1) },
+                    progress = { (state.currentTaskIndex + 1).toFloat() / totalTasks.toFloat() },
                     modifier = Modifier.fillMaxWidth()
                 )
             }
@@ -451,7 +532,7 @@ private fun AutonomousAgentBannerCard(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                         onClick = onCancelGate,
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.weight(1f).heightIn(min = 50.dp)
                     ) {
                         Text(stringResource(R.string.safety_cancel))
                     }
@@ -461,7 +542,7 @@ private fun AutonomousAgentBannerCard(
                             containerColor = omniColors.safetyAccent,
                             contentColor = Color.White
                         ),
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.weight(1f).heightIn(min = 50.dp)
                     ) {
                         Text(stringResource(R.string.safety_confirm))
                     }
@@ -519,7 +600,7 @@ private fun HeroStatusCard(
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Text(
-                                    text = "LOW-RAM ON-DEMAND",
+                                    text = "100% OFFLINE SUPER-AGENT",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = omniColors.readyAccent,
                                     fontWeight = FontWeight.Bold
@@ -559,13 +640,13 @@ private fun HeroStatusCard(
                     }
                     Spacer(modifier = Modifier.height(10.dp))
                     Text(
-                        text = "OmniVoice Agent",
+                        text = "OmniVoice Local",
                         style = MaterialTheme.typography.headlineMedium,
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "Tier 1 offline controls (<0.5s) + Tier 2 built-in Gemini AI & Search.",
+                        text = "Blind-accessible Alexa-style offline voice assistant with local AI multi-task splitting, PDF read-aloud, and No-Break music.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -608,15 +689,16 @@ private fun HeroStatusCard(
             Button(
                 onClick = onLaunchVoiceOverlay,
                 shape = RoundedCornerShape(16.dp),
-                contentPadding = PaddingValues(vertical = 14.dp),
+                contentPadding = PaddingValues(vertical = 16.dp),
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(min = 56.dp)
                     .testTag("launch_voice_overlay_button")
             ) {
                 Icon(
                     imageVector = Icons.Filled.Mic,
                     contentDescription = null,
-                    modifier = Modifier.size(20.dp)
+                    modifier = Modifier.size(22.dp)
                 )
                 Spacer(modifier = Modifier.width(10.dp))
                 Text(
@@ -630,9 +712,10 @@ private fun HeroStatusCard(
             FilledTonalButton(
                 onClick = onToggleFloatingOrb,
                 shape = RoundedCornerShape(16.dp),
-                contentPadding = PaddingValues(vertical = 12.dp),
+                contentPadding = PaddingValues(vertical = 14.dp),
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(min = 52.dp)
                     .testTag("toggle_floating_orb_button")
             ) {
                 Icon(
@@ -690,7 +773,7 @@ private fun CommandTesterCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Hybrid Command Console",
+                    text = "Offline Command Console",
                     style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onSurface
                 )
@@ -716,7 +799,7 @@ private fun CommandTesterCard(
                 OutlinedTextField(
                     value = commandText,
                     onValueChange = onCommandTextChange,
-                    placeholder = { Text("Try: 'Torch on' or 'Aaj mausam kaisa hai'") },
+                    placeholder = { Text("Try: 'Torch off, 6 baje alarm, PDF kholo aur song play'") },
                     singleLine = true,
                     shape = RoundedCornerShape(14.dp),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
@@ -729,7 +812,7 @@ private fun CommandTesterCard(
                 FilledTonalIconButton(
                     onClick = onToggleMic,
                     modifier = Modifier
-                        .size(48.dp)
+                        .size(52.dp)
                         .testTag("inline_mic_button")
                 ) {
                     Icon(
@@ -741,7 +824,7 @@ private fun CommandTesterCard(
                 FilledTonalIconButton(
                     onClick = onSubmit,
                     modifier = Modifier
-                        .size(48.dp)
+                        .size(52.dp)
                         .testTag("command_tester_send_button")
                 ) {
                     Icon(
@@ -798,7 +881,7 @@ private fun CommandTesterCard(
                     Surface(
                         shape = RoundedCornerShape(14.dp),
                         color = omniColors.safetyContainer,
-                        border = BorderStroke(1.dp, omniColors.safetyAccent.copy(alpha = 0.5f)),
+                        border = BorderStroke(1.5.dp, omniColors.safetyAccent.copy(alpha = 0.55f)),
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(top = 10.dp)
@@ -809,20 +892,21 @@ private fun CommandTesterCard(
                                     imageVector = Icons.Filled.Shield,
                                     contentDescription = null,
                                     tint = omniColors.safetyAccent,
-                                    modifier = Modifier.size(16.dp)
+                                    modifier = Modifier.size(18.dp)
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
                                     text = pending.title,
                                     style = MaterialTheme.typography.titleSmall,
-                                    color = omniColors.safetyAccent
+                                    color = omniColors.safetyAccent,
+                                    fontWeight = FontWeight.Bold
                                 )
                             }
                             Spacer(modifier = Modifier.height(8.dp))
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedButton(
                                     onClick = onCancelSafety,
-                                    modifier = Modifier.weight(1f)
+                                    modifier = Modifier.weight(1f).heightIn(min = 48.dp)
                                 ) {
                                     Text(stringResource(R.string.safety_cancel))
                                 }
@@ -832,7 +916,7 @@ private fun CommandTesterCard(
                                         containerColor = omniColors.safetyAccent,
                                         contentColor = Color.White
                                     ),
-                                    modifier = Modifier.weight(1f)
+                                    modifier = Modifier.weight(1f).heightIn(min = 48.dp)
                                 ) {
                                     Icon(
                                         imageVector = Icons.Filled.Check,
@@ -867,14 +951,17 @@ private fun PermissionRowCard(
         shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         border = BorderStroke(
-            width = 1.dp,
+            width = 1.5.dp,
             color = if (isGranted) {
-                omniColors.readyAccent.copy(alpha = 0.35f)
+                omniColors.readyAccent.copy(alpha = 0.45f)
             } else {
-                MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+                MaterialTheme.colorScheme.error.copy(alpha = 0.45f)
             }
         ),
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 72.dp)
+            .semantics(mergeDescendants = true) {}
     ) {
         Row(
             modifier = Modifier
@@ -884,14 +971,14 @@ private fun PermissionRowCard(
         ) {
             Surface(
                 shape = RoundedCornerShape(12.dp),
-                color = if (isGranted) omniColors.readyContainer else MaterialTheme.colorScheme.surfaceVariant,
-                modifier = Modifier.size(44.dp)
+                color = if (isGranted) omniColors.readyContainer else MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.6f),
+                modifier = Modifier.size(46.dp)
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
                         imageVector = icon,
                         contentDescription = null,
-                        tint = if (isGranted) omniColors.readyAccent else MaterialTheme.colorScheme.onSurfaceVariant,
+                        tint = if (isGranted) omniColors.readyAccent else MaterialTheme.colorScheme.error,
                         modifier = Modifier.size(22.dp)
                     )
                 }
@@ -903,6 +990,7 @@ private fun PermissionRowCard(
                 Text(
                     text = title,
                     style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Text(
@@ -920,7 +1008,7 @@ private fun PermissionRowCard(
                     color = omniColors.readyContainer
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(
@@ -941,13 +1029,15 @@ private fun PermissionRowCard(
             } else {
                 FilledTonalButton(
                     onClick = onClick,
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                    modifier = Modifier.testTag(testTag)
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag(testTag)
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.WarningAmber,
                         contentDescription = null,
-                        modifier = Modifier.size(15.dp)
+                        modifier = Modifier.size(16.dp)
                     )
                     Spacer(modifier = Modifier.width(4.dp))
                     Text(actionLabel, style = MaterialTheme.typography.labelLarge)

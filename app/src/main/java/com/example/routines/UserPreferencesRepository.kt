@@ -17,13 +17,15 @@ data class UserPrefsState(
     val preferredMusicApp: String = "YouTube",
     val preferredChatApp: String = "WhatsApp",
     val defaultLanguage: String = "en-IN",
-    val useGeminiTts: Boolean = false,
     val enableDeepThinking: Boolean = false,
-    val searchGroundingEnabled: Boolean = true,
+    val alexaHandsFreeMode: Boolean = true,
+    val highContrastBlindMode: Boolean = true,
+    val spokenNarrationEnabled: Boolean = true,
+    val autoUnloadIdleModel: Boolean = true,
     val themeMode: String = "system"
 ) {
     fun asPromptContext(): String {
-        return "Preferred Music App: $preferredMusicApp | Preferred Messaging App: $preferredChatApp | Language: $defaultLanguage (Hinglish/Hindi/English)"
+        return "Preferred Music App: $preferredMusicApp | Preferred Messaging App: $preferredChatApp | Language: $defaultLanguage (Hinglish/Hindi/English) | Blind-Accessible Offline Mode"
     }
 }
 
@@ -37,7 +39,7 @@ data class Routine(
 )
 
 /**
- * Low-RAM DataStore-backed storage for user preferences and Bixby-style voice/event routines.
+ * Low-RAM DataStore-backed storage for offline Super-Agent preferences and Bixby-style routines.
  * Zero background polling and reactive Compose Flows.
  */
 class UserPreferencesRepository(private val context: Context) {
@@ -46,9 +48,11 @@ class UserPreferencesRepository(private val context: Context) {
         val PREFERRED_MUSIC_APP = stringPreferencesKey("preferred_music_app")
         val PREFERRED_CHAT_APP = stringPreferencesKey("preferred_chat_app")
         val DEFAULT_LANGUAGE = stringPreferencesKey("default_language")
-        val USE_GEMINI_TTS = booleanPreferencesKey("use_gemini_tts")
         val ENABLE_DEEP_THINKING = booleanPreferencesKey("enable_deep_thinking")
-        val SEARCH_GROUNDING_ENABLED = booleanPreferencesKey("search_grounding_enabled")
+        val ALEXA_HANDS_FREE_MODE = booleanPreferencesKey("alexa_hands_free_mode")
+        val HIGH_CONTRAST_BLIND_MODE = booleanPreferencesKey("high_contrast_blind_mode")
+        val SPOKEN_NARRATION_ENABLED = booleanPreferencesKey("spoken_narration_enabled")
+        val AUTO_UNLOAD_IDLE_MODEL = booleanPreferencesKey("auto_unload_idle_model")
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val ROUTINES_JSON = stringPreferencesKey("routines_json")
     }
@@ -58,9 +62,11 @@ class UserPreferencesRepository(private val context: Context) {
             preferredMusicApp = prefs[Keys.PREFERRED_MUSIC_APP] ?: "YouTube",
             preferredChatApp = prefs[Keys.PREFERRED_CHAT_APP] ?: "WhatsApp",
             defaultLanguage = prefs[Keys.DEFAULT_LANGUAGE] ?: "en-IN",
-            useGeminiTts = prefs[Keys.USE_GEMINI_TTS] ?: false,
             enableDeepThinking = prefs[Keys.ENABLE_DEEP_THINKING] ?: false,
-            searchGroundingEnabled = prefs[Keys.SEARCH_GROUNDING_ENABLED] ?: true,
+            alexaHandsFreeMode = prefs[Keys.ALEXA_HANDS_FREE_MODE] ?: true,
+            highContrastBlindMode = prefs[Keys.HIGH_CONTRAST_BLIND_MODE] ?: true,
+            spokenNarrationEnabled = prefs[Keys.SPOKEN_NARRATION_ENABLED] ?: true,
+            autoUnloadIdleModel = prefs[Keys.AUTO_UNLOAD_IDLE_MODEL] ?: true,
             themeMode = prefs[Keys.THEME_MODE] ?: "system"
         )
     }
@@ -85,16 +91,24 @@ class UserPreferencesRepository(private val context: Context) {
         context.omniDataStore.edit { it[Keys.DEFAULT_LANGUAGE] = lang }
     }
 
-    suspend fun updateUseGeminiTts(enabled: Boolean) {
-        context.omniDataStore.edit { it[Keys.USE_GEMINI_TTS] = enabled }
-    }
-
     suspend fun updateDeepThinking(enabled: Boolean) {
         context.omniDataStore.edit { it[Keys.ENABLE_DEEP_THINKING] = enabled }
     }
 
-    suspend fun updateSearchGrounding(enabled: Boolean) {
-        context.omniDataStore.edit { it[Keys.SEARCH_GROUNDING_ENABLED] = enabled }
+    suspend fun updateAlexaHandsFreeMode(enabled: Boolean) {
+        context.omniDataStore.edit { it[Keys.ALEXA_HANDS_FREE_MODE] = enabled }
+    }
+
+    suspend fun updateHighContrastBlindMode(enabled: Boolean) {
+        context.omniDataStore.edit { it[Keys.HIGH_CONTRAST_BLIND_MODE] = enabled }
+    }
+
+    suspend fun updateSpokenNarration(enabled: Boolean) {
+        context.omniDataStore.edit { it[Keys.SPOKEN_NARRATION_ENABLED] = enabled }
+    }
+
+    suspend fun updateAutoUnloadIdleModel(enabled: Boolean) {
+        context.omniDataStore.edit { it[Keys.AUTO_UNLOAD_IDLE_MODEL] = enabled }
     }
 
     suspend fun updateThemeMode(mode: String) {

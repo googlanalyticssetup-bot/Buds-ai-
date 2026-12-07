@@ -1,20 +1,25 @@
 package com.example
 
 import com.example.actions.AppLauncher
+import com.example.actions.BlindFileAssistant
 import com.example.actions.LocalActionRouter
+import com.example.actions.PdfVoiceCommand
 import com.example.actions.SafeCaller
 import com.example.actions.SafetyDecision
 import com.example.actions.SafetyGateParser
 import com.example.actions.SystemController
-import com.example.brain.AIPlanner
 import com.example.brain.AgentAction
 import com.example.brain.HeapMemorySnapshot
+import com.example.brain.LocalBrainEngine
 import com.example.brain.MemoryUsageLogger
 import com.example.music.MediaControlAction
 import com.example.music.MusicCommandParser
 import com.example.music.MusicIntent
 import com.example.music.MusicSource
 import com.example.service.ScopedResourceTracker
+import com.example.setup.DownloadCenter
+import com.example.setup.HardwareProfiler
+import com.example.setup.LocalModelTier
 import com.example.ui.normalizeMicRms
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -75,30 +80,47 @@ class OmniVoiceCoreUnitTest {
     }
 
     @Test
-    fun localActionRouter_guardsMultiStepCommandsForTier2AutonomousAgent() {
-        assertTrue(LocalActionRouter.isMultiStepWorkflow("whatsapp khol kar rahul ko message bhejo"))
-        assertTrue(LocalActionRouter.isMultiStepWorkflow("open youtube and play lo-fi songs"))
-        assertTrue(LocalActionRouter.isMultiStepWorkflow("my files khol kar rename kar buy from rakhe"))
-        assertTrue(LocalActionRouter.isMultiStepWorkflow("audio search kar pehla song play kare"))
-        assertTrue(LocalActionRouter.isMultiStepWorkflow("gpay par 500 paise bhejo"))
-        assertFalse(LocalActionRouter.isMultiStepWorkflow("whatsapp kholo"))
-        assertFalse(LocalActionRouter.isMultiStepWorkflow("torch on karo"))
+    fun hardwareProfiler_selectsSafeQuantizedTierByRam() {
+        assertEquals(LocalModelTier.GEMMA_3_1B_INT4, HardwareProfiler.recommendTier(2.0))
+        assertEquals(LocalModelTier.GEMMA_3_1B_INT4, HardwareProfiler.recommendTier(3.0))
+        assertEquals(LocalModelTier.GEMMA_3_1B_INT4, HardwareProfiler.recommendTier(3.5))
+        assertEquals(LocalModelTier.GEMMA_2_2B_INT4, HardwareProfiler.recommendTier(4.0))
+        assertEquals(LocalModelTier.GEMMA_2_2B_INT4, HardwareProfiler.recommendTier(8.0))
     }
 
     @Test
-    fun aiPlanner_detectsLiveSearchQueriesWithoutHijackingAutomation() {
-        assertTrue(AIPlanner.isLiveSearchQuery("Aaj Delhi ka mausam kaisa hai?"))
-        assertTrue(AIPlanner.isLiveSearchQuery("What is the latest IPL cricket score?"))
-        // Automation commands containing search-like words should route to Autonomous Agent
-        assertFalse(AIPlanner.isLiveSearchQuery("WhatsApp par weather ka message bhejo"))
-        assertFalse(AIPlanner.isLiveSearchQuery("My Files me audio search kar pehla song play kare"))
-        assertFalse(AIPlanner.isLiveSearchQuery("YouTube par today most viewed video chalao"))
+    fun downloadCenter_triggersSpokenMilestonesAt25_50_75_100() {
+        assertEquals(0, DownloadCenter.nextSpokenMilestone(10, 0))
+        assertEquals(25, DownloadCenter.nextSpokenMilestone(27, 0))
+        assertEquals(0, DownloadCenter.nextSpokenMilestone(40, 25))
+        assertEquals(50, DownloadCenter.nextSpokenMilestone(52, 25))
+        assertEquals(75, DownloadCenter.nextSpokenMilestone(80, 50))
+        assertEquals(100, DownloadCenter.nextSpokenMilestone(100, 75))
     }
 
     @Test
-    fun aiPlanner_sanitizes13AutonomousActionsAndEnforcesSafetyRules() {
+    fun localBrainEngine_splitsCompoundCommandAndReordersPlaySongLastWithSafetyGate() {
+        val raw = "Torch off karo, my files se pehla song play karo, 6 baje alarm lagao, physics PDF kholo aur Maa ko call karo"
+        val split = LocalBrainEngine.splitCompoundCommandHeuristic(raw)
+        val normalized = LocalBrainEngine.normalizeTaskQueue(split)
+
+        assertEquals(5, normalized.size)
+        // Auto-Reorder Rule: PLAY_SONG must ALWAYS be the LAST task in the queue
+        assertEquals("PLAY_SONG", normalized.last().action)
+        assertEquals(5, normalized.last().id)
+
+        // Torch, Alarm, Open PDF, and Call must execute before music starts
+        assertTrue(normalized.any { it.action == "TORCH" && !it.requiresOk })
+        assertTrue(normalized.any { it.action == "ALARM" && !it.requiresOk })
+        assertTrue(normalized.any { it.action == "OPEN_PDF" && !it.requiresOk })
+        // Mandatory Safety Gate on CALL
+        assertTrue(normalized.any { it.action == "CALL" && it.requiresOk })
+    }
+
+    @Test
+    fun localBrainEngine_sanitizesActionsAndPreservesSilentNoBreakDone() {
         // 1. Safe YouTube most-viewed URL allowed
-        val ytUrl = AIPlanner.sanitizeAgentAction(
+        val ytUrl = LocalBrainEngine.sanitizeAgentAction(
             AgentAction(
                 action = "open_url",
                 value = "https://www.youtube.com/results?search_query=arijit+singh&sp=CAM%253D",
@@ -106,16 +128,16 @@ class OmniVoiceCoreUnitTest {
             )
         )
         assertEquals("OPEN_URL", ytUrl.action)
-        assertTrue(AIPlanner.isSafeHttpUrl(ytUrl.value))
+        assertTrue(LocalBrainEngine.isSafeHttpUrl(ytUrl.value))
 
         // 2. Non-HTTP(S) URL schemes must be blocked for security
-        val unsafeUrl = AIPlanner.sanitizeAgentAction(
+        val unsafeUrl = LocalBrainEngine.sanitizeAgentAction(
             AgentAction(action = "OPEN_URL", value = "javascript:alert(1)", reason = "Bad scheme")
         )
         assertEquals("FAIL", unsafeUrl.action)
 
         // 3. ASK_OK ensures "OK boliye" confirmation cue
-        val askOk = AIPlanner.sanitizeAgentAction(
+        val askOk = LocalBrainEngine.sanitizeAgentAction(
             AgentAction(action = "ASK_OK", speak = "Kya main yeh file delete kar du?", reason = "Delete file")
         )
         assertEquals("ASK_OK", askOk.action)
@@ -123,7 +145,7 @@ class OmniVoiceCoreUnitTest {
         assertTrue(askOk.speak.contains("OK", ignoreCase = true))
 
         // 4. CLEAR_AND_TYPE_ID preserves ID, value, and pressEnter
-        val renameStep = AIPlanner.sanitizeAgentAction(
+        val renameStep = LocalBrainEngine.sanitizeAgentAction(
             AgentAction(
                 action = "clear_and_type_id",
                 id = 5,
@@ -138,7 +160,7 @@ class OmniVoiceCoreUnitTest {
         assertTrue(renameStep.pressEnter)
 
         // 5. DONE preserves empty speak ("") for strict No-Break music playback
-        val silentDone = AIPlanner.sanitizeAgentAction(
+        val silentDone = LocalBrainEngine.sanitizeAgentAction(
             AgentAction(
                 action = "DONE",
                 speak = "",
@@ -150,11 +172,42 @@ class OmniVoiceCoreUnitTest {
         assertTrue(silentDone.isTerminal)
 
         // 6. Unsupported hallucinated action safely fails instead of crashing
-        val unknown = AIPlanner.sanitizeAgentAction(
+        val unknown = LocalBrainEngine.sanitizeAgentAction(
             AgentAction(action = "FORMAT_PHONE", reason = "Invalid")
         )
         assertEquals("FAIL", unknown.action)
         assertTrue(unknown.isTerminal)
+    }
+
+    @Test
+    fun blindFileAssistant_parsesPdfCommandsAndDownloadUrls() {
+        assertEquals(PdfVoiceCommand.OpenPdf("physics"), BlindFileAssistant.parsePdfCommand("physics PDF kholo"))
+        assertEquals(PdfVoiceCommand.ReadPdfAloud("physics"), BlindFileAssistant.parsePdfCommand("physics PDF padh kar sunao"))
+        assertEquals(PdfVoiceCommand.ReadPdfAloud(""), BlindFileAssistant.parsePdfCommand("PDF padh kar sunao"))
+        assertEquals(PdfVoiceCommand.NextPage, BlindFileAssistant.parsePdfCommand("agla page"))
+        assertEquals(PdfVoiceCommand.PreviousPage, BlindFileAssistant.parsePdfCommand("pichla page"))
+        assertEquals(PdfVoiceCommand.PauseReading, BlindFileAssistant.parsePdfCommand("pause reading"))
+        assertEquals(PdfVoiceCommand.StopReading, BlindFileAssistant.parsePdfCommand("stop reading"))
+        assertNull(BlindFileAssistant.parsePdfCommand("torch on karo"))
+
+        assertEquals(
+            "https://example.com/physics_notes.pdf",
+            BlindFileAssistant.parseFileDownloadUrl("file download https://example.com/physics_notes.pdf.")
+        )
+        assertNull(BlindFileAssistant.parseFileDownloadUrl("battery kitni hai"))
+    }
+
+    @Test
+    fun localActionRouter_guardsMultiStepCommandsForLocalBrainQueue() {
+        assertTrue(LocalActionRouter.isMultiStepWorkflow("whatsapp khol kar rahul ko message bhejo"))
+        assertTrue(LocalActionRouter.isMultiStepWorkflow("open youtube and play lo-fi songs"))
+        assertTrue(LocalActionRouter.isMultiStepWorkflow("my files khol kar rename kar buy from rakhe"))
+        assertTrue(LocalActionRouter.isMultiStepWorkflow("audio search kar pehla song play kare"))
+        assertTrue(LocalActionRouter.isMultiStepWorkflow("gpay par 500 paise bhejo"))
+        assertFalse(LocalActionRouter.isMultiStepWorkflow("whatsapp kholo"))
+        assertFalse(LocalActionRouter.isMultiStepWorkflow("torch on karo"))
+        assertTrue(LocalActionRouter.isCompoundMultiTask("Torch off karo, 6 baje alarm lagao aur song play karo"))
+        assertFalse(LocalActionRouter.isCompoundMultiTask("my files se pehla gaana bajao"))
     }
 
     @Test
@@ -164,13 +217,12 @@ class OmniVoiceCoreUnitTest {
         val n2 = String(charArrayOf('n', '2'))
         val n3 = String(charArrayOf('n', '3'))
 
-        // Normal exit + identity dedup + detach
         ScopedResourceTracker<String> { released.add(it) }.use { tracker ->
             tracker.track(n1)
-            tracker.track(n1) // duplicate same reference must only recycle once
+            tracker.track(n1)
             tracker.track(n2)
             tracker.track(n3)
-            tracker.detach(n2) // ownership transferred
+            tracker.detach(n2)
             assertEquals(2, tracker.trackedCount)
         }
         assertEquals(2, released.size)
@@ -178,7 +230,6 @@ class OmniVoiceCoreUnitTest {
         assertTrue(released.contains(n3))
         assertFalse(released.contains(n2))
 
-        // Exception path still guarantees 100% release
         val releasedOnErr = mutableListOf<String>()
         val e1 = String(charArrayOf('e', '1'))
         val e2 = String(charArrayOf('e', '2'))

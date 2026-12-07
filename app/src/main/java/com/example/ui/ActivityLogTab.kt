@@ -61,7 +61,7 @@ fun ActivityLogTab(
                     color = MaterialTheme.colorScheme.onBackground
                 )
                 Text(
-                    text = "Verify Tier 1 (<0.5s offline) vs Tier 2 (Gemini AI) routing",
+                    text = "Verify Tier 1 (<0.2s offline) vs Tier 2 (Local AI Multi-Task Queue)",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

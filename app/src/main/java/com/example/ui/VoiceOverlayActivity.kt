@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -34,6 +35,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -54,7 +56,7 @@ import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.BrightnessAuto
 import androidx.compose.material.icons.outlined.Language
-import androidx.compose.material.icons.outlined.TravelExplore
+import androidx.compose.material.icons.outlined.PlaylistPlay
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
@@ -90,13 +92,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import com.example.R
 import com.example.actions.ExecutionTier
-import com.example.brain.AutonomousLoopManager
-import com.example.brain.GeminiTtsSynthesizer
 import com.example.brain.OmniCommandCoordinator
 import com.example.brain.PendingSafetyAction
 import com.example.brain.StepProgressState
+import com.example.brain.TaskQueueRunner
 import com.example.brain.VoiceSessionUiState
-import com.example.brain.configureAppCheck
 import com.example.routines.UserPreferencesRepository
 import com.example.routines.UserPrefsState
 import com.example.speech.SpeechManager
@@ -107,27 +107,24 @@ import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 /**
- * Translucent glassmorphic on-demand Voice Overlay Activity.
- * Uses Android 12+ native window backdrop blur (gracefully degrading to frosted Material 3 gradients
- * on Android 10-11), adapts automatically to Light/Dark themes, and lets users watch live execution
- * over the underlying app with swipe-down-to-dismiss ergonomics.
+ * Translucent glassmorphic on-demand Voice Overlay Activity (100% Offline & Blind-Accessible).
+ * Features Vosk / Offline SpeechRecognizer capture, zero-allocation AudioWaveformVisualizer,
+ * haptic cues, and hands-free Safety Gate "OK" voice confirmation.
  */
 class VoiceOverlayActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_AUTO_LISTEN = "extra_auto_listen"
         const val EXTRA_RESUME_SAFETY_GATE = "extra_resume_safety_gate"
+        const val EXTRA_SAFETY_PROMPT = "extra_safety_prompt"
     }
 
     private var speechManager: SpeechManager? = null
     private lateinit var coordinator: OmniCommandCoordinator
     private lateinit var prefsRepository: UserPreferencesRepository
-    private val geminiTts = GeminiTtsSynthesizer()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Configure App Check immediately if launched cold via Assist gesture or Floating Orb
-        configureAppCheck(this, intent)
         enableEdgeToEdge()
         applyGlassBackdropBlurIfSupported()
 
@@ -136,19 +133,11 @@ class VoiceOverlayActivity : ComponentActivity() {
         coordinator = OmniCommandCoordinator(
             context = this,
             scope = lifecycleScope,
-            onSpeak = { text, useGeminiTts, onDone ->
-                if (useGeminiTts) {
-                    lifecycleScope.launch {
-                        val played = geminiTts.speakIfAvailable(text)
-                        if (played) {
-                            onDone?.invoke()
-                        } else {
-                            speechManager?.speak(text, onDone) ?: onDone?.invoke()
-                        }
-                    }
-                } else {
-                    speechManager?.speak(text, onDone) ?: onDone?.invoke()
-                }
+            onSpeak = { text, onDone ->
+                speechManager?.speak(text, onDone) ?: onDone?.invoke()
+            },
+            onStopSpeaking = {
+                speechManager?.stopSpeaking()
             },
             onReopenMic = {
                 val lang = coordinator.uiState.value.languageCode
@@ -163,6 +152,8 @@ class VoiceOverlayActivity : ComponentActivity() {
         )
 
         val autoListen = intent?.getBooleanExtra(EXTRA_AUTO_LISTEN, true) ?: true
+        val resumeSafetyGate = intent?.getBooleanExtra(EXTRA_RESUME_SAFETY_GATE, false) ?: false
+        val safetyPromptExtra = intent?.getStringExtra(EXTRA_SAFETY_PROMPT).orEmpty()
 
         setContent {
             val prefs by prefsRepository.userPrefsFlow.collectAsStateWithLifecycle(initialValue = UserPrefsState())
@@ -171,35 +162,36 @@ class VoiceOverlayActivity : ComponentActivity() {
 
             OmniVoiceTheme(themeMode = themeMode) {
                 val baseUiState by coordinator.uiState.collectAsStateWithLifecycle()
-                val autonomousState by AutonomousLoopManager.taskState.collectAsStateWithLifecycle()
-                val uiState = remember(baseUiState, autonomousState) {
-                    val gate = autonomousState.pendingGate
+                val queueState by TaskQueueRunner.queueState.collectAsStateWithLifecycle()
+                val uiState = remember(baseUiState, queueState) {
+                    val gate = queueState.pendingGate
                     when {
                         gate != null -> baseUiState.copy(
                             activeTier = ExecutionTier.SAFETY_GATE,
-                            transcript = gate.userGoal,
+                            transcript = queueState.originalCommand.ifBlank { gate.reason },
                             statusResponse = gate.prompt,
                             pendingSafetyAction = PendingSafetyAction(
-                                title = gate.reason.ifBlank { gate.userGoal },
+                                title = gate.reason.ifBlank { queueState.originalCommand },
                                 prompt = gate.prompt,
-                                actionCategory = "AUTONOMOUS_GATE",
+                                actionCategory = "QUEUE_GATE",
                                 managesOwnCompletion = true,
                                 onConfirm = { "" }
                             )
                         )
-                        autonomousState.isRunning -> baseUiState.copy(
+                        queueState.isRunning -> baseUiState.copy(
                             isProcessing = true,
-                            activeTier = ExecutionTier.AI_PLANNER,
-                            statusResponse = autonomousState.statusMessage,
+                            activeTier = ExecutionTier.TASK_QUEUE,
+                            statusResponse = queueState.statusMessage,
                             stepProgress = StepProgressState(
-                                current = autonomousState.currentStep,
-                                total = autonomousState.maxSteps,
-                                description = autonomousState.statusMessage
+                                current = (queueState.currentTaskIndex + 1).coerceAtMost(queueState.tasks.size.coerceAtLeast(1)),
+                                total = queueState.tasks.size.coerceAtLeast(1),
+                                description = queueState.statusMessage
                             )
                         )
                         else -> baseUiState
                     }
                 }
+
                 var hasMicPermission by remember {
                     mutableStateOf(
                         ContextCompat.checkSelfPermission(
@@ -236,7 +228,13 @@ class VoiceOverlayActivity : ComponentActivity() {
                     )
                     speechManager = mgr
 
-                    if (autoListen) {
+                    if (resumeSafetyGate && safetyPromptExtra.isNotBlank()) {
+                        mgr.speak(safetyPromptExtra) {
+                            if (hasMicPermission) {
+                                mgr.startListening(coordinator.uiState.value.languageCode)
+                            }
+                        }
+                    } else if (autoListen) {
                         if (hasMicPermission) {
                             mgr.startListening(coordinator.uiState.value.languageCode)
                         } else {
@@ -281,7 +279,7 @@ class VoiceOverlayActivity : ComponentActivity() {
                     },
                     onQuickCommand = { cmd ->
                         speechManager?.stopListening()
-                        coordinator.handleCommand(cmd, autoDismissOnUiAutomation = false)
+                        coordinator.handleCommand(cmd, autoDismissOnUiAutomation = true)
                     },
                     onConfirmSafety = {
                         speechManager?.stopListening()
@@ -297,15 +295,22 @@ class VoiceOverlayActivity : ComponentActivity() {
         }
     }
 
-    override fun onNewIntent(intent: android.content.Intent) {
+    override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (intent.getBooleanExtra(EXTRA_RESUME_SAFETY_GATE, false) ||
-            intent.getBooleanExtra(EXTRA_AUTO_LISTEN, false)
-        ) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
-                PackageManager.PERMISSION_GRANTED
-            ) {
+        val resumeGate = intent.getBooleanExtra(EXTRA_RESUME_SAFETY_GATE, false)
+        val prompt = intent.getStringExtra(EXTRA_SAFETY_PROMPT).orEmpty()
+        val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+
+        if (resumeGate && prompt.isNotBlank()) {
+            speechManager?.speak(prompt) {
+                if (hasMic) {
+                    speechManager?.startListening(coordinator.uiState.value.languageCode)
+                }
+            }
+        } else if (resumeGate || intent.getBooleanExtra(EXTRA_AUTO_LISTEN, false)) {
+            if (hasMic) {
                 speechManager?.startListening(coordinator.uiState.value.languageCode)
             }
         }
@@ -338,10 +343,11 @@ private fun GlassmorphicVoiceOverlay(
     val omniColors = LocalOmniColors.current
     val quickSamples = remember {
         listOf(
+            "Torch off karo, 6 baje alarm lagao aur song play karo",
+            "My files se pehla song play karo",
+            "PDF padh kar sunao",
             "Battery kitni hai",
-            "Torch on karo",
-            "Study mode",
-            "Aaj ka mausam kaisa hai"
+            "Screen padho"
         )
     }
 
@@ -527,7 +533,7 @@ private fun GlassmorphicVoiceOverlay(
                         }
                     }
 
-                    // StepExecutor Progress Indicator
+                    // Queue / Step Progress Indicator
                     AnimatedVisibility(
                         visible = state.isProcessing || state.stepProgress != null,
                         enter = fadeIn(),
@@ -540,7 +546,7 @@ private fun GlassmorphicVoiceOverlay(
                         ) {
                             state.stepProgress?.let { progress ->
                                 Text(
-                                    text = "Step ${progress.current}/${progress.total} · ${progress.description}",
+                                    text = "Task ${progress.current}/${progress.total} · ${progress.description}",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.primary
                                 )
@@ -553,7 +559,7 @@ private fun GlassmorphicVoiceOverlay(
                         }
                     }
 
-                    // Safety Gate Confirmation Banner
+                    // Safety Gate Confirmation Banner (High-Contrast Large Touch Targets)
                     AnimatedVisibility(
                         visible = state.pendingSafetyAction != null,
                         enter = slideInVertically { it / 2 } + fadeIn(),
@@ -562,8 +568,8 @@ private fun GlassmorphicVoiceOverlay(
                         state.pendingSafetyAction?.let { pending ->
                             Surface(
                                 shape = RoundedCornerShape(18.dp),
-                                color = omniColors.safetyContainer.copy(alpha = 0.92f),
-                                border = BorderStroke(1.dp, omniColors.safetyAccent.copy(alpha = 0.55f)),
+                                color = omniColors.safetyContainer.copy(alpha = 0.94f),
+                                border = BorderStroke(1.5.dp, omniColors.safetyAccent.copy(alpha = 0.65f)),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(top = 12.dp)
@@ -574,19 +580,20 @@ private fun GlassmorphicVoiceOverlay(
                                             imageVector = Icons.Filled.Shield,
                                             contentDescription = null,
                                             tint = omniColors.safetyAccent,
-                                            modifier = Modifier.size(18.dp)
+                                            modifier = Modifier.size(20.dp)
                                         )
                                         Spacer(modifier = Modifier.width(8.dp))
                                         Text(
                                             text = stringResource(R.string.safety_gate_title),
                                             style = MaterialTheme.typography.titleSmall,
-                                            color = omniColors.safetyAccent
+                                            color = omniColors.safetyAccent,
+                                            fontWeight = FontWeight.Bold
                                         )
                                     }
                                     Spacer(modifier = Modifier.height(6.dp))
                                     Text(
                                         text = pending.prompt,
-                                        style = MaterialTheme.typography.bodyMedium,
+                                        style = MaterialTheme.typography.bodyLarge,
                                         color = MaterialTheme.colorScheme.onSurface
                                     )
                                     Spacer(modifier = Modifier.height(10.dp))
@@ -598,6 +605,7 @@ private fun GlassmorphicVoiceOverlay(
                                             onClick = onCancelSafety,
                                             modifier = Modifier
                                                 .weight(1f)
+                                                .heightIn(min = 52.dp)
                                                 .testTag("safety_cancel_button")
                                         ) {
                                             Text(stringResource(R.string.safety_cancel))
@@ -610,12 +618,13 @@ private fun GlassmorphicVoiceOverlay(
                                             ),
                                             modifier = Modifier
                                                 .weight(1f)
+                                                .heightIn(min = 52.dp)
                                                 .testTag("safety_confirm_button")
                                         ) {
                                             Icon(
                                                 imageVector = Icons.Filled.Check,
                                                 contentDescription = null,
-                                                modifier = Modifier.size(16.dp)
+                                                modifier = Modifier.size(18.dp)
                                             )
                                             Spacer(modifier = Modifier.width(6.dp))
                                             Text(stringResource(R.string.safety_confirm))
@@ -680,18 +689,18 @@ private fun TierBadgePill(tier: ExecutionTier, isListening: Boolean) {
             omniColors.safetyAccent,
             Icons.Filled.Shield
         )
-        tier == ExecutionTier.LIVE_SEARCH -> Triple(
-            MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.88f),
+        tier == ExecutionTier.TASK_QUEUE -> Triple(
+            MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.90f),
             MaterialTheme.colorScheme.onSecondaryContainer,
-            Icons.Outlined.TravelExplore
+            Icons.Outlined.PlaylistPlay
         )
-        tier == ExecutionTier.AI_PLANNER || tier == ExecutionTier.DEEP_THINK -> Triple(
-            MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.88f),
+        tier == ExecutionTier.LOCAL_BRAIN || tier == ExecutionTier.DEEP_THINK -> Triple(
+            MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.90f),
             MaterialTheme.colorScheme.onTertiaryContainer,
             Icons.Outlined.AutoAwesome
         )
         else -> Triple(
-            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.88f),
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.90f),
             MaterialTheme.colorScheme.onPrimaryContainer,
             Icons.Outlined.Bolt
         )
@@ -714,7 +723,7 @@ private fun TierBadgePill(tier: ExecutionTier, isListening: Boolean) {
             )
             Spacer(modifier = Modifier.width(6.dp))
             Text(
-                text = if (isListening) "Listening…" else tier.badgeLabel,
+                text = if (isListening) "Listening (Offline)…" else tier.badgeLabel,
                 style = MaterialTheme.typography.labelMedium,
                 color = fg,
                 fontWeight = FontWeight.SemiBold

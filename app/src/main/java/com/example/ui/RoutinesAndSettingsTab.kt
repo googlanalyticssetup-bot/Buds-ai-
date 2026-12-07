@@ -16,13 +16,15 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AccessibilityNew
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Hearing
+import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.OfflineBolt
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.RecordVoiceOver
-import androidx.compose.material.icons.filled.TravelExplore
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -67,9 +69,11 @@ fun RoutinesAndSettingsTab(
     onPreferredMusicAppChange: (String) -> Unit,
     onLanguageChange: (String) -> Unit,
     onThemeModeChange: (AppThemeMode) -> Unit,
-    onToggleGeminiTts: (Boolean) -> Unit,
+    onToggleAlexaHandsFree: (Boolean) -> Unit,
+    onToggleHighContrast: (Boolean) -> Unit,
+    onToggleSpokenNarration: (Boolean) -> Unit,
+    onToggleAutoUnloadModel: (Boolean) -> Unit,
     onToggleDeepThinking: (Boolean) -> Unit,
-    onToggleSearchGrounding: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var showCreateDialog by rememberSaveable { mutableStateOf(false) }
@@ -128,11 +132,11 @@ fun RoutinesAndSettingsTab(
             )
         }
 
-        // 3. Built-in Gemini AI & Voice Settings
+        // 3. Offline Local AI & Blind Accessibility Preferences
         item {
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = "Gemini AI & Voice Preferences",
+                text = "Local AI & Blind Accessibility",
                 style = MaterialTheme.typography.titleLarge,
                 color = MaterialTheme.colorScheme.onBackground
             )
@@ -190,34 +194,56 @@ fun RoutinesAndSettingsTab(
                     HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
 
                     PreferenceToggleRow(
-                        icon = Icons.Filled.TravelExplore,
-                        title = "Google Search Grounding",
-                        subtitle = "Use live web results for weather, news & scores",
-                        checked = prefs.searchGroundingEnabled,
-                        testTag = "toggle_search_grounding",
-                        onCheckedChange = onToggleSearchGrounding
-                    )
-
-                    HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
-
-                    PreferenceToggleRow(
-                        icon = Icons.Filled.Psychology,
-                        title = "Deep Thinking Mode",
-                        subtitle = "High reasoning for complex multi-step plans",
-                        checked = prefs.enableDeepThinking,
-                        testTag = "toggle_deep_thinking",
-                        onCheckedChange = onToggleDeepThinking
+                        icon = Icons.Filled.Hearing,
+                        title = "Alexa Hands-Free Eyes-Free Mode",
+                        subtitle = "Haptic buzz cues & spoken Safety Gate prompts",
+                        checked = prefs.alexaHandsFreeMode,
+                        testTag = "toggle_alexa_hands_free",
+                        onCheckedChange = onToggleAlexaHandsFree
                     )
 
                     HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
 
                     PreferenceToggleRow(
                         icon = Icons.Filled.RecordVoiceOver,
-                        title = "Natural Gemini TTS (AI Replies)",
-                        subtitle = "Cloud speech for Gemini answers; offline uses instant Android TTS",
-                        checked = prefs.useGeminiTts,
-                        testTag = "toggle_gemini_tts",
-                        onCheckedChange = onToggleGeminiTts
+                        title = "Spoken Queue Narration",
+                        subtitle = "Announce progress between chained tasks (never breaks music)",
+                        checked = prefs.spokenNarrationEnabled,
+                        testTag = "toggle_spoken_narration",
+                        onCheckedChange = onToggleSpokenNarration
+                    )
+
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
+
+                    PreferenceToggleRow(
+                        icon = Icons.Filled.AccessibilityNew,
+                        title = "High-Contrast TalkBack Mode",
+                        subtitle = "Merged screen-reader cards & >=52dp accessible controls",
+                        checked = prefs.highContrastBlindMode,
+                        testTag = "toggle_high_contrast",
+                        onCheckedChange = onToggleHighContrast
+                    )
+
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
+
+                    PreferenceToggleRow(
+                        icon = Icons.Filled.Memory,
+                        title = "Auto-Unload Local AI After 90s Idle",
+                        subtitle = "Protects 2–3 GB RAM phones (<60 MB idle background RAM)",
+                        checked = prefs.autoUnloadIdleModel,
+                        testTag = "toggle_auto_unload_model",
+                        onCheckedChange = onToggleAutoUnloadModel
+                    )
+
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
+
+                    PreferenceToggleRow(
+                        icon = Icons.Filled.Psychology,
+                        title = "Local Deep Thinking (Larger Context)",
+                        subtitle = "Higher token depth for complex multi-app plans (best on 4+ GB RAM)",
+                        checked = prefs.enableDeepThinking,
+                        testTag = "toggle_deep_thinking",
+                        onCheckedChange = onToggleDeepThinking
                     )
 
                     HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
@@ -259,7 +285,7 @@ fun RoutinesAndSettingsTab(
                     Spacer(modifier = Modifier.height(12.dp))
                     Surface(
                         shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Row(
@@ -267,14 +293,14 @@ fun RoutinesAndSettingsTab(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
-                                imageVector = Icons.Filled.AutoAwesome,
+                                imageVector = Icons.Filled.OfflineBolt,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.size(18.dp)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "Powered by Firebase AI Logic (no manual API key needed).",
+                                text = "100% Offline Local AI Engine (MediaPipe LlmInference + Vosk STT · Zero Cloud API Keys).",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer
                             )

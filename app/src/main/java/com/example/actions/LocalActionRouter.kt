@@ -2,6 +2,7 @@ package com.example.actions
 
 import android.content.Context
 import android.media.AudioManager
+import com.example.brain.LocalBrainEngine
 import com.example.music.MusicCommandParser
 import com.example.music.OmniMusicPlaybackService
 import com.example.music.SmartMusicController
@@ -15,9 +16,9 @@ enum class ExecutionTier(val badgeLabel: String) {
     FINGERS_ENGINE("Tier 1 · Fingers"),
     ROUTINE("Tier 1 · Routine"),
     SAFETY_GATE("Safety Gate"),
-    AI_PLANNER("Tier 2 · Gemini AI"),
-    LIVE_SEARCH("Tier 2 · Live Search"),
-    DEEP_THINK("Tier 2 · Deep Think")
+    LOCAL_BRAIN("Tier 2 · Local AI"),
+    TASK_QUEUE("Multi-Task Queue"),
+    DEEP_THINK("Local Deep Think")
 }
 
 data class ActionResult(
@@ -29,24 +30,98 @@ data class ActionResult(
 )
 
 /**
- * Tier 1 Offline Fast-Path Router.
- * Always evaluated BEFORE Tier 2 Cloud AI so 80% of daily commands execute in <0.5s with zero API calls.
+ * Tier 1 Offline Fast-Path Router (<0.2s, ZERO UI taps, ZERO cloud calls).
+ * Handles single-step Music (Dual-Source + No-Break), PDF Open/Read-Aloud/Page controls,
+ * File URL Downloads, Torch, Wi-Fi/BT, Volume, Alarm, Battery, Notifications, Fingers, and App Launch.
+ * Compound multi-task commands automatically bypass to Tier 2 LocalBrainEngine + TaskQueueRunner.
  */
-class LocalActionRouter(context: Context) {
-    private val appLauncher = AppLauncher(context)
-    private val systemController = SystemController(context)
-    private val smartMusicController = SmartMusicController(context)
-    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+class LocalActionRouter(
+    private val context: Context,
+    private val speakerCallback: ((String, (() -> Unit)?) -> Unit)? = null,
+    private val stopSpeakerCallback: (() -> Unit)? = null
+) {
+    private val appContext = context.applicationContext
+    private val appLauncher = AppLauncher(appContext)
+    private val systemController = SystemController(appContext)
+    private val smartMusicController = SmartMusicController(appContext)
+    private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
 
-    fun route(rawCommand: String): ActionResult {
+    fun route(rawCommand: String, allowCompoundBypass: Boolean = true): ActionResult {
         val cmd = rawCommand.lowercase(Locale.ROOT).trim()
         if (cmd.isEmpty()) {
             return ActionResult(false, "")
         }
 
-        // 0. Smart Dual-Source Music & "No-Break Playback" (Local MediaStore -> YouTube Fallback + Controls)
-        // Checked before multi-step guard so Hinglish requests like "my files se pehla gaana bajao"
-        // and "YouTube par Kesariya chalao" execute instantly without TTS interruption.
+        // 0a. Compound multi-task guard: e.g., "Torch off karo, 6 baje alarm lagao, physics PDF kholo aur song play karo"
+        // Routes directly to LocalBrainEngine.decomposeCommand -> TaskQueueRunner so ALL subtasks run in order!
+        if (allowCompoundBypass && isCompoundMultiTask(rawCommand)) {
+            return ActionResult(false, "")
+        }
+
+        // 0b. Direct File URL Download ("file download https://...")
+        val downloadUrl = BlindFileAssistant.parseFileDownloadUrl(rawCommand)
+        if (downloadUrl != null) {
+            val msg = BlindFileAssistant.downloadFileFromUrl(appContext, downloadUrl) { completion ->
+                speakerCallback?.invoke(completion, null)
+            }
+            return ActionResult(true, msg, ExecutionTier.LOCAL_FAST_PATH)
+        }
+
+        // 0c. Blind-Accessible PDF Search / Open / Page-by-Page TTS Reader
+        val pdfCmd = BlindFileAssistant.parsePdfCommand(rawCommand)
+        if (pdfCmd != null) {
+            return when (pdfCmd) {
+                is PdfVoiceCommand.OpenPdf -> ActionResult(
+                    handled = true,
+                    feedback = BlindFileAssistant.openPdfByQuery(appContext, pdfCmd.query),
+                    tier = ExecutionTier.LOCAL_FAST_PATH
+                )
+                is PdfVoiceCommand.ReadPdfAloud -> {
+                    val speaker = speakerCallback
+                    val msg = if (speaker != null) {
+                        BlindFileAssistant.startReadingPdfByQuery(appContext, pdfCmd.query, speaker)
+                    } else {
+                        BlindFileAssistant.openPdfByQuery(appContext, pdfCmd.query)
+                    }
+                    ActionResult(
+                        handled = true,
+                        feedback = msg,
+                        tier = ExecutionTier.LOCAL_FAST_PATH,
+                        suppressTts = speaker != null
+                    )
+                }
+                PdfVoiceCommand.NextPage -> ActionResult(
+                    handled = true,
+                    feedback = BlindFileAssistant.nextPage(appContext, speakerCallback),
+                    tier = ExecutionTier.LOCAL_FAST_PATH,
+                    suppressTts = true
+                )
+                PdfVoiceCommand.PreviousPage -> ActionResult(
+                    handled = true,
+                    feedback = BlindFileAssistant.previousPage(appContext, speakerCallback),
+                    tier = ExecutionTier.LOCAL_FAST_PATH,
+                    suppressTts = true
+                )
+                PdfVoiceCommand.PauseReading -> ActionResult(
+                    handled = true,
+                    feedback = BlindFileAssistant.pauseReading { stopSpeakerCallback?.invoke() },
+                    tier = ExecutionTier.LOCAL_FAST_PATH
+                )
+                PdfVoiceCommand.ResumeReading -> ActionResult(
+                    handled = true,
+                    feedback = BlindFileAssistant.resumeReading(appContext, speakerCallback),
+                    tier = ExecutionTier.LOCAL_FAST_PATH,
+                    suppressTts = true
+                )
+                PdfVoiceCommand.StopReading -> ActionResult(
+                    handled = true,
+                    feedback = BlindFileAssistant.stopReading { stopSpeakerCallback?.invoke() },
+                    tier = ExecutionTier.LOCAL_FAST_PATH
+                )
+            }
+        }
+
+        // 0d. Smart Dual-Source Music & "No-Break Playback" (Local MediaStore -> YouTube Fallback + Controls)
         val musicIntent = MusicCommandParser.parse(rawCommand)
         if (musicIntent != null) {
             val outcome = smartMusicController.handle(musicIntent)
@@ -59,9 +134,9 @@ class LocalActionRouter(context: Context) {
             )
         }
 
-        // Complex multi-step conjunctions (e.g., "WhatsApp khol kar Rahul ko message bhejo")
-        // should go directly to Tier 2 Gemini AI Planner instead of prematurely matching "khol".
-        if (isMultiStepWorkflow(cmd)) {
+        // Complex single-app UI workflows (e.g., "WhatsApp khol kar Rahul ko message bhejo")
+        // go to LocalBrainEngine + TaskQueueRunner instead of prematurely matching "khol".
+        if (allowCompoundBypass && isMultiStepWorkflow(cmd)) {
             return ActionResult(false, "")
         }
 
@@ -256,6 +331,10 @@ class LocalActionRouter(context: Context) {
     }
 
     companion object {
+        fun isCompoundMultiTask(rawCommand: String): Boolean {
+            return LocalBrainEngine.splitCompoundCommandHeuristic(rawCommand).size > 1
+        }
+
         fun isMultiStepWorkflow(lowerCmd: String): Boolean {
             return lowerCmd.contains("khol kar") ||
                 lowerCmd.contains("kholkar") ||

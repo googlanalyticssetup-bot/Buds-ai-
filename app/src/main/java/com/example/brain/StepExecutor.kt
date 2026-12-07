@@ -55,7 +55,7 @@ class StepExecutor(context: Context) {
 
             "OPEN_URL" -> {
                 val url = action.value.trim()
-                if (!AIPlanner.isSafeHttpUrl(url)) {
+                if (!LocalBrainEngine.isSafeHttpUrl(url)) {
                     return SingleActionOutcome(
                         success = false,
                         historyEntry = "OPEN_URL rejected unsafe URL: $url",

@@ -1,6 +1,7 @@
 package com.example.util
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.role.RoleManager
 import android.content.ComponentName
 import android.content.Context
@@ -8,6 +9,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.content.ContextCompat
 import com.example.service.OmniAccessibilityService
@@ -20,7 +22,8 @@ data class PermissionHealthSnapshot(
     val isDefaultAssistant: Boolean = false,
     val hasAccessibility: Boolean = false,
     val hasNotificationAccess: Boolean = false,
-    val hasOverlay: Boolean = false
+    val hasOverlay: Boolean = false,
+    val isIgnoringBatteryOptimizations: Boolean = false
 ) {
     val readyCount: Int
         get() = listOf(
@@ -30,10 +33,11 @@ data class PermissionHealthSnapshot(
             isDefaultAssistant,
             hasAccessibility,
             hasNotificationAccess,
-            hasOverlay
+            hasOverlay,
+            isIgnoringBatteryOptimizations
         ).count { it }
 
-    val totalCount: Int = 7
+    val totalCount: Int = 8
 }
 
 object PermissionHealth {
@@ -45,7 +49,8 @@ object PermissionHealth {
         isDefaultAssistant = isDefaultAssistant(ctx),
         hasAccessibility = hasAccessibility(),
         hasNotificationAccess = hasNotificationAccess(ctx),
-        hasOverlay = hasOverlay(ctx)
+        hasOverlay = hasOverlay(ctx),
+        isIgnoringBatteryOptimizations = isIgnoringBatteryOptimizations(ctx)
     )
 
     fun hasMic(ctx: Context): Boolean =
@@ -97,6 +102,11 @@ object PermissionHealth {
 
     fun hasOverlay(ctx: Context): Boolean = Settings.canDrawOverlays(ctx)
 
+    fun isIgnoringBatteryOptimizations(ctx: Context): Boolean {
+        val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
+        return pm.isIgnoringBatteryOptimizations(ctx.packageName)
+    }
+
     fun openAccessibilitySettings(ctx: Context) {
         safeStartSettings(ctx, Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
     }
@@ -117,6 +127,20 @@ object PermissionHealth {
 
     fun openVoiceAssistantSettings(ctx: Context) {
         safeStartSettings(ctx, Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
+    }
+
+    @SuppressLint("BatteryLife")
+    fun openBatteryOptimizationSettings(ctx: Context) {
+        val directIntent = Intent(
+            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+            Uri.parse("package:${ctx.packageName}")
+        )
+        try {
+            directIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            ctx.startActivity(directIntent)
+        } catch (_: Exception) {
+            safeStartSettings(ctx, Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+        }
     }
 
     private fun safeStartSettings(ctx: Context, intent: Intent) {

@@ -46,7 +46,6 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.example.brain.configureAppCheck
 import com.example.ui.ActivityLogTab
 import com.example.ui.ControlCenterTab
 import com.example.ui.GlassmorphicFloatingOrb
@@ -62,9 +61,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
-        // STEP 1 (MANDATORY): Configure Firebase App Check with launch intent BEFORE UI/ViewModels
-        configureAppCheck(this, intent)
 
         // If invoked directly via android.intent.action.ASSIST, open the translucent Voice Overlay
         if (intent?.action == Intent.ACTION_ASSIST) {
@@ -123,13 +119,16 @@ private fun OmniVoiceAppShell(
     val routines by viewModel.routines.collectAsStateWithLifecycle()
     val logs by viewModel.activityLogs.collectAsStateWithLifecycle()
     val sessionState by viewModel.sessionState.collectAsStateWithLifecycle()
-    val autonomousTaskState by viewModel.autonomousTaskState.collectAsStateWithLifecycle()
+    val queueState by viewModel.queueState.collectAsStateWithLifecycle()
     val musicPlaybackState by viewModel.musicPlaybackState.collectAsStateWithLifecycle()
+    val downloadState by viewModel.downloadState.collectAsStateWithLifecycle()
+    val localModelState by viewModel.localModelState.collectAsStateWithLifecycle()
+    val pdfReadingState by viewModel.pdfReadingState.collectAsStateWithLifecycle()
     val isFloatingOrbActive by viewModel.isFloatingOrbActive.collectAsStateWithLifecycle()
     val themeMode = AppThemeMode.fromKey(prefs.themeMode)
     val context = androidx.compose.ui.platform.LocalContext.current
 
-    // Auto-refresh Permission Health snapshot every time the user returns from Android Settings
+    // Auto-refresh Permission Health & Local Model status every time the user returns from Android Settings
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -153,6 +152,23 @@ private fun OmniVoiceAppShell(
         ActivityResultContracts.RequestPermission()
     ) { viewModel.refreshPermissions() }
 
+    // Android SAF Pickers (Zero broad storage permissions required)
+    val modelImportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importLocalModel(uri)
+        }
+    }
+
+    val pdfPickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.pickAndReadPdf(uri)
+        }
+    }
+
     val navItems = listOf(
         Triple(OmniTab.CONTROL, stringResource(R.string.tab_control_center), Icons.Filled.Dashboard to Icons.Outlined.Dashboard),
         Triple(OmniTab.ROUTINES, stringResource(R.string.tab_routines), Icons.Filled.AutoFixHigh to Icons.Outlined.AutoFixHigh),
@@ -168,7 +184,7 @@ private fun OmniVoiceAppShell(
             floatingActionButton = {
                 GlassmorphicFloatingOrb(
                     onClick = onLaunchVoiceOverlay,
-                    size = 58.dp,
+                    size = 60.dp,
                     isPulsing = !sessionState.isListening,
                     testTagName = "in_app_floating_glass_orb"
                 )
@@ -232,8 +248,11 @@ private fun OmniVoiceAppShell(
                         OmniTab.CONTROL -> ControlCenterTab(
                             health = health,
                             sessionState = sessionState,
-                            autonomousTaskState = autonomousTaskState,
+                            queueState = queueState,
                             musicPlaybackState = musicPlaybackState,
+                            downloadState = downloadState,
+                            localModelState = localModelState,
+                            pdfReadingState = pdfReadingState,
                             isFloatingOrbActive = isFloatingOrbActive,
                             themeMode = themeMode,
                             onCycleThemeMode = {
@@ -253,6 +272,15 @@ private fun OmniVoiceAppShell(
                             },
                             onStopAutonomousTask = { viewModel.stopAutonomousTask() },
                             onMusicControl = { viewModel.sendMusicControl(it) },
+                            onDownloadSpeechPack = { viewModel.startSpeechPackDownload() },
+                            onDownloadLocalModel = { viewModel.startLocalModelDownload() },
+                            onImportLocalModel = { modelImportLauncher.launch(arrayOf("*/*")) },
+                            onUnloadLocalModel = { viewModel.unloadLocalModel() },
+                            onPickPdfToRead = { pdfPickerLauncher.launch(arrayOf("application/pdf")) },
+                            onPdfPreviousPage = { viewModel.pdfPreviousPage() },
+                            onPdfPauseOrResume = { viewModel.pdfPauseOrResume() },
+                            onPdfNextPage = { viewModel.pdfNextPage() },
+                            onPdfStopReading = { viewModel.pdfStopReading() },
                             onRunCommand = { viewModel.submitTextCommand(it) },
                             onToggleInlineMic = {
                                 if (health.hasMic) {
@@ -279,6 +307,7 @@ private fun OmniVoiceAppShell(
                             onOpenAccessibility = { PermissionHealth.openAccessibilitySettings(context) },
                             onOpenNotificationAccess = { PermissionHealth.openNotificationAccess(context) },
                             onOpenOverlaySettings = { PermissionHealth.openOverlaySettings(context) },
+                            onOpenBatteryOptimization = { PermissionHealth.openBatteryOptimizationSettings(context) },
                             modifier = contentModifier
                         )
 
@@ -293,9 +322,11 @@ private fun OmniVoiceAppShell(
                             onPreferredMusicAppChange = { viewModel.updatePreferredMusicApp(it) },
                             onLanguageChange = { viewModel.updateDefaultLanguage(it) },
                             onThemeModeChange = { viewModel.updateThemeMode(it) },
-                            onToggleGeminiTts = { viewModel.updateUseGeminiTts(it) },
+                            onToggleAlexaHandsFree = { viewModel.updateAlexaHandsFreeMode(it) },
+                            onToggleHighContrast = { viewModel.updateHighContrastBlindMode(it) },
+                            onToggleSpokenNarration = { viewModel.updateSpokenNarration(it) },
+                            onToggleAutoUnloadModel = { viewModel.updateAutoUnloadIdleModel(it) },
                             onToggleDeepThinking = { viewModel.updateDeepThinking(it) },
-                            onToggleSearchGrounding = { viewModel.updateSearchGrounding(it) },
                             modifier = contentModifier
                         )
 
